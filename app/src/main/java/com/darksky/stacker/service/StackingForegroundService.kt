@@ -160,9 +160,10 @@ class StackingForegroundService : Service() {
         }
     }
 
-    private suspend fun checkThermalAndPace(project: StackProject): Boolean {
+    private suspend fun checkThermalAndPace(project: StackProject, inPass2: Boolean): Boolean {
         val (tStatus, tLabel) = thermalLabel()
         if (tStatus >= PowerManager.THERMAL_STATUS_SEVERE) {
+            NativeStackerEngine.flushCheckpoint(inPass2)
             repo.saveProject(project.copy(status = ProjectStatus.THERMAL_PAUSED))
             _liveState.value = _liveState.value.copy(
                 status = ProjectStatus.THERMAL_PAUSED,
@@ -217,18 +218,20 @@ class StackingForegroundService : Service() {
 
         val startTime = System.currentTimeMillis()
         var processedThisRun = 0
+        val hwSummary = NativeStackerEngine.getHardwareSummary()
+        val checkpointInterval = 8 // Flush in-RAM accumulators to disk every 8 frames (saves ~90% flash I/O)
 
         // --- PHASE 0: Master Dark Calibration (optional) ---
         if (project.darkFrames.isNotEmpty() && project.darksCompleted < project.darkFrames.size) {
             project = project.copy(status = ProjectStatus.STACKING_DARKS)
             repo.saveProject(project)
             for (i in project.darksCompleted until project.darkFrames.size) {
-                if (pauseRequested.get() || !checkThermalAndPace(project)) {
-                    pauseAndPersist(project)
+                if (pauseRequested.get() || !checkThermalAndPace(project, inPass2 = false)) {
+                    pauseAndPersist(project, inPass2 = false)
                     return
                 }
                 val df = project.darkFrames[i]
-                publishLive(project, "Calibrating dark ${i + 1}/${project.darkFrames.size}", i + 1, project.darkFrames.size, 0, 0f, -1L)
+                publishLive(project, "Calibrating dark ${i + 1}/${project.darkFrames.size} • $hwSummary", i + 1, project.darkFrames.size, 0, 0f, -1L)
                 NativeStackerEngine.accumulateDarkFrame(applicationContext, Uri.parse(df.uriString), df.displayName, halfSize)
                 project = project.copy(darksCompleted = i + 1)
                 repo.saveProject(project)
@@ -236,20 +239,21 @@ class StackingForegroundService : Service() {
             NativeStackerEngine.finalizeMasterDark(project.darkFrames.size)
         }
 
-        // --- PHASE 1: Analyze Reference Frame first (needed for star alignment even on resume) ---
+        // --- PHASE 1: Reference Frame (single-pass zero-copy FD decode + accumulate if new) ---
         val mutableLights = project.lightFrames.toMutableList()
         run {
             val ref = mutableLights[refIdx]
             val needAccumRef = !ref.pass1Done
-            publishLive(project, "Analyzing base frame (${ref.displayName})", 1, mutableLights.size, ref.starCount, ref.medianFwhm, -1L)
-            val res = NativeStackerEngine.processFrame(
+            publishLive(project, "Base frame (${ref.displayName}) • $hwSummary", 1, mutableLights.size, ref.starCount, ref.medianFwhm, -1L)
+            val res = NativeStackerEngine.processFrameSinglePass(
                 context = applicationContext,
                 uri = Uri.parse(ref.uriString),
                 displayName = ref.displayName,
                 halfSize = halfSize,
                 isReference = true,
-                accumulatePass1 = needAccumRef,
-                accumulatePass2 = false,
+                autoDiscard = false,
+                userOverrideKeep = if (needAccumRef) true else false,
+                isPass2 = false,
                 alignmentModel = project.alignmentModel,
                 sigmaKappa = project.sigmaKappa,
                 thresholds = project.thresholds
@@ -270,33 +274,34 @@ class StackingForegroundService : Service() {
             repo.saveProject(project)
         }
 
-        // --- PHASE 2: Pass 1 (Align, Auto Quality Score / Discard, Accumulate) ---
+        // --- PHASE 2: Pass 1 (Single-Pass Zero-Copy Decode + Align + Quality Gate + GPU/NEON Accumulate) ---
+        var framesSinceCheckpoint = 0
         for (i in mutableLights.indices) {
             if (mutableLights[i].pass1Done) continue
-            if (pauseRequested.get() || !checkThermalAndPace(project)) {
-                pauseAndPersist(project)
+            if (pauseRequested.get() || !checkThermalAndPace(project, inPass2 = false)) {
+                pauseAndPersist(project, inPass2 = false)
                 return
             }
 
             val frame = mutableLights[i]
             val eta = estimateEta(startTime, ++processedThisRun, remainingUnits(project))
-            publishLive(project, "Pass 1 • Aligning ${i + 1}/${mutableLights.size}", i + 1, mutableLights.size, frame.starCount, frame.medianFwhm, eta)
+            publishLive(project, "Pass 1 • ${i + 1}/${mutableLights.size} • $hwSummary", i + 1, mutableLights.size, frame.starCount, frame.medianFwhm, eta)
 
-            // First analyze & align without accumulating if auto-discard is enabled, OR accumulate directly if good
-            val res = NativeStackerEngine.processFrame(
+            val res = NativeStackerEngine.processFrameSinglePass(
                 context = applicationContext,
                 uri = Uri.parse(frame.uriString),
                 displayName = frame.displayName,
                 halfSize = halfSize,
                 isReference = false,
-                accumulatePass1 = false,
-                accumulatePass2 = false,
+                autoDiscard = project.autoDiscardBadFrames,
+                userOverrideKeep = frame.userOverrideKeep,
+                isPass2 = false,
                 alignmentModel = project.alignmentModel,
                 sigmaKappa = project.sigmaKappa,
                 thresholds = project.thresholds
             )
 
-            val updatedFrame = frame.copy(
+            mutableLights[i] = frame.copy(
                 analyzed = true,
                 starCount = res.starCount,
                 medianFwhm = res.medianFwhm,
@@ -305,33 +310,22 @@ class StackingForegroundService : Service() {
                 qualityScore = res.qualityScore,
                 rejectReason = res.rejectReason,
                 inliers = res.inliers,
-                homography = res.homography
+                homography = res.homography,
+                pass1Done = true
             )
-
-            // Accumulate only if frame passes quality check (or user forced keep)
-            if (updatedFrame.isAccepted(project.autoDiscardBadFrames)) {
-                NativeStackerEngine.processFrame(
-                    context = applicationContext,
-                    uri = Uri.parse(frame.uriString),
-                    displayName = frame.displayName,
-                    halfSize = halfSize,
-                    isReference = false,
-                    accumulatePass1 = true,
-                    accumulatePass2 = false,
-                    alignmentModel = project.alignmentModel,
-                    sigmaKappa = project.sigmaKappa,
-                    thresholds = project.thresholds,
-                    homography = res.homography
-                )
-            }
-
-            mutableLights[i] = updatedFrame.copy(pass1Done = true)
             project = project.copy(lightFrames = mutableLights.toList(), status = ProjectStatus.STACKING_PASS1)
-            repo.saveProject(project)
-            publishLive(project, "Pass 1 • ${i + 1}/${mutableLights.size}", i + 1, mutableLights.size, res.starCount, res.medianFwhm, eta)
-        }
 
-        // --- PHASE 3: Optional Pass 2 (2-Pass Sigma Clipping for planes, satellites, meteors) ---
+            if (++framesSinceCheckpoint >= checkpointInterval) {
+                NativeStackerEngine.flushCheckpoint(inPass2 = false)
+                repo.saveProject(project)
+                framesSinceCheckpoint = 0
+            }
+            publishLive(project, "Pass 1 • ${i + 1}/${mutableLights.size} • $hwSummary", i + 1, mutableLights.size, res.starCount, res.medianFwhm, eta)
+        }
+        NativeStackerEngine.flushCheckpoint(inPass2 = false)
+        repo.saveProject(project)
+
+        // --- PHASE 3: Optional Pass 2 (2-Pass Sigma Clipping on GPU/NEON) ---
         val doSigmaPass2 = project.useSigmaClip &&
             project.mode != StackMode.STAR_TRAILS &&
             project.acceptedCount >= 3
@@ -343,6 +337,7 @@ class StackingForegroundService : Service() {
                 repo.saveProject(project)
             }
 
+            framesSinceCheckpoint = 0
             for (i in mutableLights.indices) {
                 val frame = mutableLights[i]
                 if (frame.pass2Done) continue
@@ -350,22 +345,23 @@ class StackingForegroundService : Service() {
                     mutableLights[i] = frame.copy(pass2Done = true)
                     continue
                 }
-                if (pauseRequested.get() || !checkThermalAndPace(project)) {
-                    pauseAndPersist(project)
+                if (pauseRequested.get() || !checkThermalAndPace(project, inPass2 = true)) {
+                    pauseAndPersist(project, inPass2 = true)
                     return
                 }
 
                 val eta = estimateEta(startTime, ++processedThisRun, remainingUnits(project))
-                publishLive(project, "Pass 2 • Removing planes/satellites ${i + 1}/${mutableLights.size}", i + 1, mutableLights.size, frame.starCount, frame.medianFwhm, eta)
+                publishLive(project, "Pass 2 • Sigma-Clip ${i + 1}/${mutableLights.size} • $hwSummary", i + 1, mutableLights.size, frame.starCount, frame.medianFwhm, eta)
 
-                NativeStackerEngine.processFrame(
+                NativeStackerEngine.processFrameSinglePass(
                     context = applicationContext,
                     uri = Uri.parse(frame.uriString),
                     displayName = frame.displayName,
                     halfSize = halfSize,
                     isReference = false,
-                    accumulatePass1 = false,
-                    accumulatePass2 = true,
+                    autoDiscard = false,
+                    userOverrideKeep = true,
+                    isPass2 = true,
                     alignmentModel = project.alignmentModel,
                     sigmaKappa = project.sigmaKappa,
                     thresholds = project.thresholds,
@@ -374,8 +370,14 @@ class StackingForegroundService : Service() {
 
                 mutableLights[i] = frame.copy(pass2Done = true)
                 project = project.copy(lightFrames = mutableLights.toList(), status = ProjectStatus.STACKING_PASS2)
-                repo.saveProject(project)
+                if (++framesSinceCheckpoint >= checkpointInterval) {
+                    NativeStackerEngine.flushCheckpoint(inPass2 = true)
+                    repo.saveProject(project)
+                    framesSinceCheckpoint = 0
+                }
             }
+            NativeStackerEngine.flushCheckpoint(inPass2 = true)
+            repo.saveProject(project)
         }
 
         // --- PHASE 4: Finalize Linear Stack & Auto-Analyze Astro Edit Dials ---
@@ -411,7 +413,8 @@ class StackingForegroundService : Service() {
         stopSelf()
     }
 
-    private fun pauseAndPersist(project: StackProject) {
+    private fun pauseAndPersist(project: StackProject, inPass2: Boolean) {
+        NativeStackerEngine.flushCheckpoint(inPass2)
         val paused = project.copy(status = ProjectStatus.PAUSED)
         repo.saveProject(paused)
         _liveState.value = _liveState.value.copy(

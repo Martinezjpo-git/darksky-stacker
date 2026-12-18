@@ -80,7 +80,11 @@ fun NewStackScreen(
         if (treeUri != null) {
             persistPermission(treeUri)
             val doc = DocumentFile.fromTreeUri(context, treeUri)
-            val allowedExt = setOf("arw", "dng", "cr2", "cr3", "nef", "orf", "raf", "rw2", "jpg", "jpeg", "png")
+            val allowedExt = setOf(
+                "arw", "srf", "sr2", "nef", "nrw", "cr3", "cr2", "crw",
+                "dng", "orf", "raf", "rw2", "pef", "srw", "rwl",
+                "hif", "heif", "heic", "jpg", "jpeg", "png"
+            )
             val files = doc?.listFiles()
                 ?.filter { it.isFile && (it.name?.substringAfterLast('.', "")?.lowercase() in allowedExt) }
                 ?.sortedBy { it.name }
@@ -148,7 +152,7 @@ fun NewStackScreen(
                 Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
                     Text("1. Select RAW / Photo Frames", fontWeight = FontWeight.Bold, fontSize = 15.sp)
                     Text(
-                        if (lightFrames.isEmpty()) "Supports Sony .ARW, .DNG, .CR2, .NEF, JPEG (including USB-C SD card readers)"
+                        if (lightFrames.isEmpty()) "Supports Sony .ARW/.HIF, Nikon Zf .NEF, Canon .CR3/.CR2, .DNG, Fuji .RAF, JPEG (internal or USB-C card reader)"
                         else "${lightFrames.size} light frames selected (Base: ${lightFrames[lightFrames.size / 2].displayName})",
                         fontSize = 12.sp,
                         color = MaterialTheme.colorScheme.onSurfaceVariant

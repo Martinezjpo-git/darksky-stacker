@@ -4,9 +4,11 @@
 
 #include "astro_editor.h"
 #include "image_types.h"
+#include "parallel_pool.h"
 #include "raw_decoder.h"
 #include "stack_accumulator.h"
 #include "star_align.h"
+#include "vulkan_compute.h"
 
 #include <memory>
 #include <mutex>
@@ -25,7 +27,6 @@ struct EngineSession {
     DiskCheckpointAccumulator accum;
     std::vector<Star> refStars;
     ImageF32 previewLinear;
-    std::vector<float> previewSkyMask;
     std::string workDir;
 };
 
@@ -93,20 +94,15 @@ void packEditParams(const EditParams& p, float* out) {
     out[21] = p.lumaDenoise;
 }
 
-// Helper: decode either RAW via LibRaw or fallback to packed ARGB float image
-bool decodeRawOrFail(JNIEnv* env, jbyteArray rawBytes, bool halfSize, ImageF32& outImg) {
-    jsize len = env->GetArrayLength(rawBytes);
-    std::vector<uint8_t> buf(static_cast<size_t>(len));
-    env->GetByteArrayRegion(rawBytes, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+bool decodeRawOrFail(int fd, bool halfSize, ImageF32& outImg) {
     std::string err;
-    if (!decodeRawBuffer(buf.data(), buf.size(), halfSize, outImg, err)) {
-        LOGE("RAW decode failed: %s", err.c_str());
+    if (!decodeRawFd(fd, halfSize, outImg, err)) {
+        LOGE("RAW FD decode failed: %s", err.c_str());
         return false;
     }
     return true;
 }
 
-// Helper: convert an Android Bitmap (JPEG/PNG decoded by Android) to linear ImageF32
 bool bitmapToLinear(JNIEnv* env, jobject bitmap, ImageF32& outImg) {
     AndroidBitmapInfo info;
     if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return false;
@@ -119,19 +115,21 @@ bool bitmapToLinear(JNIEnv* env, jobject bitmap, ImageF32& outImg) {
     outImg.rgb.resize(static_cast<size_t>(info.width) * info.height * 3);
 
     const uint8_t* src = reinterpret_cast<const uint8_t*>(pixels);
-    for (uint32_t y = 0; y < info.height; ++y) {
-        const uint8_t* row = src + y * info.stride;
-        for (uint32_t x = 0; x < info.width; ++x) {
-            size_t di = (static_cast<size_t>(y) * info.width + x) * 3;
-            auto toLin = [](uint8_t c) {
-                float s = c / 255.0f;
-                return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
-            };
-            outImg.rgb[di]     = toLin(row[x * 4]);
-            outImg.rgb[di + 1] = toLin(row[x * 4 + 1]);
-            outImg.rgb[di + 2] = toLin(row[x * 4 + 2]);
+    parallelForRows(static_cast<int>(info.height), [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            const uint8_t* row = src + static_cast<size_t>(y) * info.stride;
+            for (uint32_t x = 0; x < info.width; ++x) {
+                size_t di = (static_cast<size_t>(y) * info.width + x) * 3;
+                auto toLin = [](uint8_t c) {
+                    float s = c / 255.0f;
+                    return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
+                };
+                outImg.rgb[di]     = toLin(row[x * 4]);
+                outImg.rgb[di + 1] = toLin(row[x * 4 + 1]);
+                outImg.rgb[di + 2] = toLin(row[x * 4 + 2]);
+            }
         }
-    }
+    });
     AndroidBitmap_unlockPixels(env, bitmap);
     return true;
 }
@@ -140,19 +138,25 @@ bool bitmapToLinear(JNIEnv* env, jobject bitmap, ImageF32& outImg) {
 
 extern "C" {
 
-JNIEXPORT jintArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_decodeRawPreviewNative(
-    JNIEnv* env, jobject, jbyteArray rawBytes, jint maxDim, jintArray outDims
-) {
-    jsize len = env->GetArrayLength(rawBytes);
-    std::vector<uint8_t> buf(static_cast<size_t>(len));
-    env->GetByteArrayRegion(rawBytes, 0, len, reinterpret_cast<jbyte*>(buf.data()));
+JNIEXPORT jstring JNICALL
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_getHardwareSummaryNative(JNIEnv* env, jobject) {
+    auto& vk = VulkanComputeAccelerator::instance();
+    int threads = ParallelPool::instance().threadCount();
+    std::string summary = vk.isAvailable()
+        ? (std::string("Vulkan GPU (") + vk.deviceName() + ") + " + std::to_string(threads) + "-Core NEON")
+        : (std::to_string(threads) + "-Core ARM64 NEON CPU");
+    return env->NewStringUTF(summary.c_str());
+}
 
+JNIEXPORT jintArray JNICALL
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_decodeRawPreviewFdNative(
+    JNIEnv* env, jobject, jint fd, jint maxDim, jintArray outDims
+) {
     std::vector<uint32_t> argb;
     int w = 0, h = 0;
     std::string err;
-    if (!decodeRawPreview(buf.data(), buf.size(), maxDim, argb, w, h, err)) {
-        LOGE("Preview decode failed: %s", err.c_str());
+    if (!decodeRawPreviewFd(fd, maxDim, argb, w, h, err)) {
+        LOGE("Preview FD decode failed: %s", err.c_str());
         return nullptr;
     }
     jint dims[2] = {w, h};
@@ -161,6 +165,18 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_decodeRawPreviewNative
     jintArray res = env->NewIntArray(static_cast<jsize>(argb.size()));
     env->SetIntArrayRegion(res, 0, static_cast<jsize>(argb.size()), reinterpret_cast<const jint*>(argb.data()));
     return res;
+}
+
+JNIEXPORT jintArray JNICALL
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_probeRawDimensionsFdNative(
+    JNIEnv* env, jobject, jint fd, jboolean halfSize
+) {
+    ImageF32 img;
+    if (!decodeRawOrFail(fd, halfSize == JNI_TRUE, img)) return nullptr;
+    jint dims[2] = {img.width, img.height};
+    jintArray out = env->NewIntArray(2);
+    env->SetIntArrayRegion(out, 0, 2, dims);
+    return out;
 }
 
 JNIEXPORT jboolean JNICALL
@@ -192,44 +208,57 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_setSkyMaskNative(
     return gSession->accum.setSkyMask(m, maskW, maskH, featherPx) ? JNI_TRUE : JNI_FALSE;
 }
 
-// Analyze a frame (RAW bytes or Bitmap) -> returns float[6]:
-// [starCount, medianFwhm, medianEccentricity, skyBackground, qualityScore, rejectReason]
-// Also caches refStars if isReference == true, or computes alignment homography into outHomography9.
+// Single-pass zero-copy frame processor:
+// Decodes RAW via FD (or Bitmap), scores quality, aligns stars, and IMMEDIATELY accumulates in RAM
+// if accepted — eliminating the 2x double-decode bottleneck!
 JNIEXPORT jfloatArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_analyzeAndProcessFrameNative(
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_processFrameSinglePassNative(
     JNIEnv* env, jobject,
-    jbyteArray rawBytesOrNull,
+    jint rawFdOrNeg1,
     jobject bitmapOrNull,
     jboolean halfSize,
     jboolean isReference,
-    jboolean accumulatePass1,
-    jboolean accumulatePass2,
+    jboolean autoDiscard,
+    jint overrideMode,       // -1 = auto, 0 = force discard, 1 = force keep
+    jboolean isPass2,
     jint alignModel,
     jfloat sigmaKappa,
     jfloatArray thresholds5,
     jdoubleArray inOutHomography9
 ) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return nullptr;
-
+    // Decode OUTSIDE the session lock so future pipelined decode can overlap cleanly
     ImageF32 img;
     bool decoded = false;
-    if (rawBytesOrNull != nullptr) {
-        decoded = decodeRawOrFail(env, rawBytesOrNull, halfSize == JNI_TRUE, img);
+    if (rawFdOrNeg1 >= 0) {
+        decoded = decodeRawOrFail(rawFdOrNeg1, halfSize == JNI_TRUE, img);
     } else if (bitmapOrNull != nullptr) {
         decoded = bitmapToLinear(env, bitmapOrNull, img);
     }
 
-    jfloat metrics[7] = {0, 0, 0, 0, 0, static_cast<float>(RejectReason::DECODE_ERROR), 0};
+    jfloat metrics[8] = {0, 0, 0, 0, 0, static_cast<float>(RejectReason::DECODE_ERROR), 0, 0};
     if (!decoded) {
-        jfloatArray out = env->NewFloatArray(7);
-        env->SetFloatArrayRegion(out, 0, 7, metrics);
+        jfloatArray out = env->NewFloatArray(8);
+        env->SetFloatArrayRegion(out, 0, 8, metrics);
         return out;
     }
 
-    // Lazily initialize accumulator dimensions on first decoded frame if width/height were 0
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    if (!gSession) return nullptr;
+
     if (gSession->accum.width() == 0) {
         gSession->accum.initOrResume(gSession->workDir, img.width, img.height, StackMode::FREEZE_GROUND, true, false);
+    }
+
+    Homography H = Homography::identity();
+    if (isPass2 == JNI_TRUE && inOutHomography9 != nullptr) {
+        env->GetDoubleArrayRegion(inOutHomography9, 0, 9, H.m);
+        H.valid = true;
+        bool ok = gSession->accum.accumulateFramePass2(img, H, sigmaKappa);
+        metrics[5] = ok ? static_cast<float>(RejectReason::OK) : static_cast<float>(RejectReason::DECODE_ERROR);
+        metrics[7] = ok ? 1.0f : 0.0f;
+        jfloatArray out = env->NewFloatArray(8);
+        env->SetFloatArrayRegion(out, 0, 8, metrics);
+        return out;
     }
 
     QualityThresholds qt;
@@ -243,17 +272,6 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_analyzeAndProcessFrame
         qt.starDetectSigma = t[4];
     }
 
-    Homography H = Homography::identity();
-    if (accumulatePass2 == JNI_TRUE && inOutHomography9 != nullptr) {
-        env->GetDoubleArrayRegion(inOutHomography9, 0, 9, H.m);
-        H.valid = true;
-        bool ok = gSession->accum.accumulateFramePass2(img, H, sigmaKappa);
-        metrics[5] = ok ? static_cast<float>(RejectReason::OK) : static_cast<float>(RejectReason::DECODE_ERROR);
-        jfloatArray out = env->NewFloatArray(7);
-        env->SetFloatArrayRegion(out, 0, 7, metrics);
-        return out;
-    }
-
     std::vector<Star> stars;
     FrameQuality q;
     const auto& mask = gSession->accum.skyMask();
@@ -263,6 +281,7 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_analyzeAndProcessFrame
         gSession->refStars = stars;
         H = Homography::identity();
         H.inliers = static_cast<int>(stars.size());
+        q.rejectReason = RejectReason::OK;
     } else if (!gSession->refStars.empty()) {
         H = alignStars(gSession->refStars, stars, static_cast<AlignmentModel>(alignModel));
         if (!H.valid) {
@@ -274,7 +293,18 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_analyzeAndProcessFrame
         env->SetDoubleArrayRegion(inOutHomography9, 0, 9, H.m);
     }
 
-    if (accumulatePass1 == JNI_TRUE && H.valid) {
+    bool accepted = false;
+    if (overrideMode == 1) {
+        accepted = H.valid;
+    } else if (overrideMode == 0) {
+        accepted = false;
+    } else if (autoDiscard == JNI_TRUE) {
+        accepted = H.valid && (q.rejectReason == RejectReason::OK);
+    } else {
+        accepted = H.valid;
+    }
+
+    if (accepted) {
         gSession->accum.accumulateFramePass1(img, H);
     }
 
@@ -285,23 +315,33 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_analyzeAndProcessFrame
     metrics[4] = q.qualityScore;
     metrics[5] = static_cast<float>(q.rejectReason);
     metrics[6] = static_cast<float>(H.inliers);
+    metrics[7] = accepted ? 1.0f : 0.0f;
 
-    jfloatArray out = env->NewFloatArray(7);
-    env->SetFloatArrayRegion(out, 0, 7, metrics);
+    jfloatArray out = env->NewFloatArray(8);
+    env->SetFloatArrayRegion(out, 0, 8, metrics);
     return out;
 }
 
 JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_accumulateDarkFrameNative(
-    JNIEnv* env, jobject, jbyteArray rawBytesOrNull, jobject bitmapOrNull, jboolean halfSize
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_flushCheckpointNative(
+    JNIEnv*, jobject, jboolean inPass2
 ) {
     std::lock_guard<std::mutex> lock(gSessionMutex);
     if (!gSession) return JNI_FALSE;
+    return gSession->accum.flushCheckpoint(inPass2 == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_darksky_stacker_nativeengine_NativeStackerEngine_accumulateDarkFrameFdNative(
+    JNIEnv* env, jobject, jint rawFdOrNeg1, jobject bitmapOrNull, jboolean halfSize
+) {
     ImageF32 img;
-    bool ok = (rawBytesOrNull != nullptr)
-        ? decodeRawOrFail(env, rawBytesOrNull, halfSize == JNI_TRUE, img)
+    bool ok = (rawFdOrNeg1 >= 0)
+        ? decodeRawOrFail(rawFdOrNeg1, halfSize == JNI_TRUE, img)
         : (bitmapOrNull != nullptr && bitmapToLinear(env, bitmapOrNull, img));
     if (!ok) return JNI_FALSE;
+    std::lock_guard<std::mutex> lock(gSessionMutex);
+    if (!gSession) return JNI_FALSE;
     return gSession->accum.accumulateDarkFrame(img) ? JNI_TRUE : JNI_FALSE;
 }
 
@@ -408,18 +448,6 @@ Java_com_darksky_stacker_nativeengine_NativeStackerEngine_exportFullResTiffNativ
     ImageF32 display;
     applyAstroEditPipeline(fullLin, nullptr, params, display);
     return writeTiff16(outPath, display) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jintArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_probeRawDimensionsNative(
-    JNIEnv* env, jobject, jbyteArray rawBytes, jboolean halfSize
-) {
-    ImageF32 img;
-    if (!decodeRawOrFail(env, rawBytes, halfSize == JNI_TRUE, img)) return nullptr;
-    jint dims[2] = {img.width, img.height};
-    jintArray out = env->NewIntArray(2);
-    env->SetIntArrayRegion(out, 0, 2, dims);
-    return out;
 }
 
 } // extern "C"

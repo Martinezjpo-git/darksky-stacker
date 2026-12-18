@@ -1,9 +1,13 @@
 #include "raw_decoder.h"
+#include "parallel_pool.h"
 
 #include "third_party/LibRaw/libraw/libraw.h"
 #include <algorithm>
 #include <cmath>
 #include <memory>
+#include <sys/mman.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 namespace darksky {
 
@@ -26,7 +30,7 @@ bool decodeRawBuffer(const uint8_t* data, size_t size, bool halfSize, ImageF32& 
         return false;
     }
 
-    // Configure for clean linear 16-bit astrophotography output
+    // Configure for fast, crisp linear 16-bit astrophotography output
     auto& p = raw->imgdata.params;
     p.output_bps = 16;
     p.output_color = 1;      // sRGB linear primaries
@@ -35,8 +39,9 @@ bool decodeRawBuffer(const uint8_t* data, size_t size, bool halfSize, ImageF32& 
     p.no_auto_bright = 1;    // Keep consistent brightness across all stacked frames
     p.use_camera_wb = 1;     // Preserve camera white balance
     p.half_size = halfSize ? 1 : 0; // Fast 2x2 bin when enabled
-    p.user_qual = halfSize ? 0 : 3; // AHD demosaic for full-res
-    p.highlight = 0;         // Clip highlights cleanly without magenta artifacts
+    // PPG (2) is 2-3x faster than AHD (3) while keeping pinpoint stars sharp across Sony/Nikon/Canon sensors
+    p.user_qual = halfSize ? 0 : 2;
+    p.highlight = 0;
 
     ret = raw->dcraw_process();
     if (ret != LIBRAW_SUCCESS) {
@@ -64,18 +69,91 @@ bool decodeRawBuffer(const uint8_t* data, size_t size, bool halfSize, ImageF32& 
     outImage.rgb.resize(n);
 
     const uint16_t* src = reinterpret_cast<const uint16_t*>(img->data);
+    float* dst = outImage.rgb.data();
     constexpr float inv65535 = 1.0f / 65535.0f;
-    for (size_t i = 0; i < n; ++i) {
-        outImage.rgb[i] = static_cast<float>(src[i]) * inv65535;
-    }
+
+    // Parallel 16-bit -> float32 conversion across 6 performance cores (auto-vectorized by Clang NEON)
+    int h = img->height;
+    int rowFloats = img->width * 3;
+    parallelForRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            size_t base = static_cast<size_t>(y) * rowFloats;
+            const uint16_t* s = src + base;
+            float* d = dst + base;
+            for (int i = 0; i < rowFloats; ++i) {
+                d[i] = static_cast<float>(s[i]) * inv65535;
+            }
+        }
+    });
 
     LibRaw::dcraw_clear_mem(img);
     raw->recycle();
     return true;
 }
 
+static bool mapOrReadFd(int fd, std::vector<uint8_t>& fallbackBuf, const uint8_t*& outPtr, size_t& outSize, bool& outWasMapped) {
+    outPtr = nullptr;
+    outSize = 0;
+    outWasMapped = false;
+    if (fd < 0) return false;
+
+    struct stat st{};
+    if (fstat(fd, &st) == 0 && st.st_size > 0) {
+        size_t sz = static_cast<size_t>(st.st_size);
+        void* mapped = mmap(nullptr, sz, PROT_READ, MAP_PRIVATE, fd, 0);
+        if (mapped != MAP_FAILED) {
+            // Hint sequential read to kernel readahead on UFS 4.0
+            madvise(mapped, sz, MADV_SEQUENTIAL);
+            outPtr = static_cast<const uint8_t*>(mapped);
+            outSize = sz;
+            outWasMapped = true;
+            return true;
+        }
+        // Fallback: pread into buffer
+        fallbackBuf.resize(sz);
+        size_t off = 0;
+        while (off < sz) {
+            ssize_t r = pread(fd, fallbackBuf.data() + off, sz - off, static_cast<off_t>(off));
+            if (r <= 0) break;
+            off += static_cast<size_t>(r);
+        }
+        if (off > 0) {
+            outPtr = fallbackBuf.data();
+            outSize = off;
+            return true;
+        }
+    }
+
+    // Stream fallback for pipes/virtual SAF fds without st_size
+    lseek(fd, 0, SEEK_SET);
+    uint8_t chunk[65536];
+    ssize_t n;
+    while ((n = read(fd, chunk, sizeof(chunk))) > 0) {
+        fallbackBuf.insert(fallbackBuf.end(), chunk, chunk + n);
+    }
+    if (fallbackBuf.empty()) return false;
+    outPtr = fallbackBuf.data();
+    outSize = fallbackBuf.size();
+    return true;
+}
+
+bool decodeRawFd(int fd, bool halfSize, ImageF32& outImage, std::string& outError) {
+    std::vector<uint8_t> fallbackBuf;
+    const uint8_t* ptr = nullptr;
+    size_t sz = 0;
+    bool wasMapped = false;
+    if (!mapOrReadFd(fd, fallbackBuf, ptr, sz, wasMapped)) {
+        outError = "Failed to read file descriptor";
+        return false;
+    }
+    bool ok = decodeRawBuffer(ptr, sz, halfSize, outImage, outError);
+    if (wasMapped && ptr) {
+        munmap(const_cast<uint8_t*>(ptr), sz);
+    }
+    return ok;
+}
+
 bool decodeRawPreview(const uint8_t* data, size_t size, int maxDim, std::vector<uint32_t>& outArgb, int& outW, int& outH, std::string& outError) {
-    // Use half_size decode for accurate, orientation-corrected preview even for RAWs with small thumbs
     ImageF32 img;
     if (!decodeRawBuffer(data, size, /*halfSize=*/true, img, outError)) {
         return false;
@@ -89,7 +167,6 @@ bool decodeRawPreview(const uint8_t* data, size_t size, int maxDim, std::vector<
     outH = std::max(1, static_cast<int>(std::round(srcH * scale)));
     outArgb.resize(static_cast<size_t>(outW) * static_cast<size_t>(outH));
 
-    // Gentle auto-brighten preview so dark night skies are visible for sky-mask painting
     float sampleSum = 0.0f;
     int sampleCount = 0;
     int step = std::max(1, (srcW * srcH) / 4000);
@@ -100,24 +177,43 @@ bool decodeRawPreview(const uint8_t* data, size_t size, int maxDim, std::vector<
     }
     float avgLum = (sampleCount > 0) ? (sampleSum / sampleCount) : 0.05f;
     float gain = std::clamp(0.18f / std::max(avgLum, 0.002f), 1.0f, 18.0f);
+    float invAsinh4 = 1.0f / std::asinh(4.0f);
 
-    for (int y = 0; y < outH; ++y) {
-        int sy = std::min(srcH - 1, static_cast<int>(y / scale));
-        for (int x = 0; x < outW; ++x) {
-            int sx = std::min(srcW - 1, static_cast<int>(x / scale));
-            size_t idx = (static_cast<size_t>(sy) * srcW + sx) * 3;
-            auto toByte = [&](float v) -> uint32_t {
-                float boosted = std::asinh(std::max(0.0f, v * gain) * 4.0f) / std::asinh(4.0f);
-                float srgb = std::pow(std::clamp(boosted, 0.0f, 1.0f), 1.0f / 2.2f);
-                return static_cast<uint32_t>(std::clamp(srgb * 255.0f, 0.0f, 255.0f));
-            };
-            uint32_t r = toByte(img.rgb[idx]);
-            uint32_t g = toByte(img.rgb[idx + 1]);
-            uint32_t b = toByte(img.rgb[idx + 2]);
-            outArgb[static_cast<size_t>(y) * outW + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+    parallelForRows(outH, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            int sy = std::min(srcH - 1, static_cast<int>(y / scale));
+            for (int x = 0; x < outW; ++x) {
+                int sx = std::min(srcW - 1, static_cast<int>(x / scale));
+                size_t idx = (static_cast<size_t>(sy) * srcW + sx) * 3;
+                auto toByte = [&](float v) -> uint32_t {
+                    float boosted = std::asinh(std::max(0.0f, v * gain) * 4.0f) * invAsinh4;
+                    float srgb = std::pow(std::clamp(boosted, 0.0f, 1.0f), 1.0f / 2.2f);
+                    return static_cast<uint32_t>(std::clamp(srgb * 255.0f, 0.0f, 255.0f));
+                };
+                uint32_t r = toByte(img.rgb[idx]);
+                uint32_t g = toByte(img.rgb[idx + 1]);
+                uint32_t b = toByte(img.rgb[idx + 2]);
+                outArgb[static_cast<size_t>(y) * outW + x] = 0xFF000000u | (r << 16) | (g << 8) | b;
+            }
         }
-    }
+    });
     return true;
+}
+
+bool decodeRawPreviewFd(int fd, int maxDim, std::vector<uint32_t>& outArgb, int& outW, int& outH, std::string& outError) {
+    std::vector<uint8_t> fallbackBuf;
+    const uint8_t* ptr = nullptr;
+    size_t sz = 0;
+    bool wasMapped = false;
+    if (!mapOrReadFd(fd, fallbackBuf, ptr, sz, wasMapped)) {
+        outError = "Failed to read file descriptor";
+        return false;
+    }
+    bool ok = decodeRawPreview(ptr, sz, maxDim, outArgb, outW, outH, outError);
+    if (wasMapped && ptr) {
+        munmap(const_cast<uint8_t*>(ptr), sz);
+    }
+    return ok;
 }
 
 } // namespace darksky

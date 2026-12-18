@@ -3,6 +3,14 @@ plugins {
     id("org.jetbrains.kotlin.plugin.compose")
 }
 
+// Avoid Windows OneDrive file-locking on Gradle build intermediates & native .so files
+if (projectDir.absolutePath.contains("OneDrive", ignoreCase = true)) {
+    val localAppData = System.getenv("LOCALAPPDATA")
+    if (!localAppData.isNullOrBlank()) {
+        layout.buildDirectory.set(file("$localAppData/DarkSkyStackerBuild/app"))
+    }
+}
+
 android {
     namespace = "com.darksky.stacker"
     compileSdk = 35

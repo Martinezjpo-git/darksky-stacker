@@ -1,4 +1,5 @@
 #include "astro_editor.h"
+#include "parallel_pool.h"
 #include "star_align.h"
 
 #include <algorithm>
@@ -141,31 +142,35 @@ static void gaussianBlur1D(const std::vector<float>& src, std::vector<float>& ds
     std::vector<float> tmp(static_cast<size_t>(w) * h, 0.0f);
     dst.assign(static_cast<size_t>(w) * h, 0.0f);
 
-    for (int y = 0; y < h; ++y) {
-        size_t row = static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            float acc = 0.0f;
-            for (int i = -rad; i <= rad; ++i) {
-                int sx = std::clamp(x + i, 0, w - 1);
-                acc += src[row + sx] * k[i + rad];
+    parallelForRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                float acc = 0.0f;
+                for (int i = -rad; i <= rad; ++i) {
+                    int sx = std::clamp(x + i, 0, w - 1);
+                    acc += src[row + sx] * k[i + rad];
+                }
+                tmp[row + x] = acc;
             }
-            tmp[row + x] = acc;
         }
-    }
-    for (int y = 0; y < h; ++y) {
-        size_t row = static_cast<size_t>(y) * w;
-        for (int x = 0; x < w; ++x) {
-            float acc = 0.0f;
-            for (int i = -rad; i <= rad; ++i) {
-                int sy = std::clamp(y + i, 0, h - 1);
-                acc += tmp[static_cast<size_t>(sy) * w + x] * k[i + rad];
+    });
+    parallelForRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            size_t row = static_cast<size_t>(y) * w;
+            for (int x = 0; x < w; ++x) {
+                float acc = 0.0f;
+                for (int i = -rad; i <= rad; ++i) {
+                    int sy = std::clamp(y + i, 0, h - 1);
+                    acc += tmp[static_cast<size_t>(sy) * w + x] * k[i + rad];
+                }
+                dst[row + x] = acc;
             }
-            dst[row + x] = acc;
         }
-    }
+    });
 }
 
-// 2D convolution with small oriented PSF kernel (for Richardson-Lucy star/trail deconvolution)
+// 2D convolution with small oriented PSF kernel (parallelized across 6 cores for fast RL deconvolution)
 static void convolve2D(
     const std::vector<float>& src,
     std::vector<float>& dst,
@@ -175,21 +180,23 @@ static void convolve2D(
 ) {
     int kSize = 2 * kRad + 1;
     dst.assign(static_cast<size_t>(w) * h, 0.0f);
-    for (int y = 0; y < h; ++y) {
-        for (int x = 0; x < w; ++x) {
-            float acc = 0.0f;
-            for (int ky = -kRad; ky <= kRad; ++ky) {
-                int sy = std::clamp(y + ky, 0, h - 1);
-                const float* sRow = &src[static_cast<size_t>(sy) * w];
-                const float* kRow = &kernel[(ky + kRad) * kSize];
-                for (int kx = -kRad; kx <= kRad; ++kx) {
-                    int sx = std::clamp(x + kx, 0, w - 1);
-                    acc += sRow[sx] * kRow[kx + kRad];
+    parallelForRows(h, [&](int y0, int y1) {
+        for (int y = y0; y < y1; ++y) {
+            for (int x = 0; x < w; ++x) {
+                float acc = 0.0f;
+                for (int ky = -kRad; ky <= kRad; ++ky) {
+                    int sy = std::clamp(y + ky, 0, h - 1);
+                    const float* sRow = &src[static_cast<size_t>(sy) * w];
+                    const float* kRow = &kernel[(ky + kRad) * kSize];
+                    for (int kx = -kRad; kx <= kRad; ++kx) {
+                        int sx = std::clamp(x + kx, 0, w - 1);
+                        acc += sRow[sx] * kRow[kx + kRad];
+                    }
                 }
+                dst[static_cast<size_t>(y) * w + x] = acc;
             }
-            dst[static_cast<size_t>(y) * w + x] = acc;
         }
-    }
+    });
 }
 
 static void applyLightPollutionRemoval(ImageF32& img, const std::vector<float>* skyMask, float strength, float smoothness) {
@@ -262,32 +269,34 @@ static void applyLightPollutionRemoval(ImageF32& img, const std::vector<float>* 
     float minG = *std::min_element(gridG.begin(), gridG.end()) * 0.2f;
     float minB = *std::min_element(gridB.begin(), gridB.end()) * 0.2f;
 
-    for (int y = 0; y < img.height; ++y) {
-        float fy = (static_cast<float>(y) + 0.5f) / img.height * (gy - 1);
-        int y0 = std::clamp(static_cast<int>(fy), 0, gy - 1);
-        int y1 = std::min(y0 + 1, gy - 1);
-        float ty = fy - y0;
-        for (int x = 0; x < img.width; ++x) {
-            float fx = (static_cast<float>(x) + 0.5f) / img.width * (gx - 1);
-            int x0 = std::clamp(static_cast<int>(fx), 0, gx - 1);
-            int x1 = std::min(x0 + 1, gx - 1);
-            float tx = fx - x0;
+    parallelForRows(img.height, [&](int y0Row, int y1Row) {
+        for (int y = y0Row; y < y1Row; ++y) {
+            float fy = (static_cast<float>(y) + 0.5f) / img.height * (gy - 1);
+            int y0 = std::clamp(static_cast<int>(fy), 0, gy - 1);
+            int y1 = std::min(y0 + 1, gy - 1);
+            float ty = fy - y0;
+            for (int x = 0; x < img.width; ++x) {
+                float fx = (static_cast<float>(x) + 0.5f) / img.width * (gx - 1);
+                int x0 = std::clamp(static_cast<int>(fx), 0, gx - 1);
+                int x1 = std::min(x0 + 1, gx - 1);
+                float tx = fx - x0;
 
-            auto sampleG = [&](const std::vector<float>& g) {
-                return g[y0 * gx + x0] * (1 - tx) * (1 - ty)
-                     + g[y0 * gx + x1] * tx * (1 - ty)
-                     + g[y1 * gx + x0] * (1 - tx) * ty
-                     + g[y1 * gx + x1] * tx * ty;
-            };
+                auto sampleG = [&](const std::vector<float>& g) {
+                    return g[y0 * gx + x0] * (1 - tx) * (1 - ty)
+                         + g[y0 * gx + x1] * tx * (1 - ty)
+                         + g[y1 * gx + x0] * (1 - tx) * ty
+                         + g[y1 * gx + x1] * tx * ty;
+                };
 
-            size_t i = static_cast<size_t>(y) * img.width + x;
-            float maskW = useMask ? (*skyMask)[i] : 1.0f;
-            float s = strength * maskW;
-            img.rgb[i * 3]     = std::max(0.0f, img.rgb[i * 3]     - s * std::max(0.0f, sampleG(gridR) - minR));
-            img.rgb[i * 3 + 1] = std::max(0.0f, img.rgb[i * 3 + 1] - s * std::max(0.0f, sampleG(gridG) - minG));
-            img.rgb[i * 3 + 2] = std::max(0.0f, img.rgb[i * 3 + 2] - s * std::max(0.0f, sampleG(gridB) - minB));
+                size_t i = static_cast<size_t>(y) * img.width + x;
+                float maskW = useMask ? (*skyMask)[i] : 1.0f;
+                float s = strength * maskW;
+                img.rgb[i * 3]     = std::max(0.0f, img.rgb[i * 3]     - s * std::max(0.0f, sampleG(gridR) - minR));
+                img.rgb[i * 3 + 1] = std::max(0.0f, img.rgb[i * 3 + 1] - s * std::max(0.0f, sampleG(gridG) - minG));
+                img.rgb[i * 3 + 2] = std::max(0.0f, img.rgb[i * 3 + 2] - s * std::max(0.0f, sampleG(gridB) - minB));
+            }
         }
-    }
+    });
 }
 
 static void applyStarDeconvolution(ImageF32& img, const EditParams& params) {
@@ -451,48 +460,48 @@ void applyAstroEditPipeline(
     float invAsinhNorm = 1.0f / std::asinh(asinhS);
     float invGamma = 1.0f / std::clamp(params.midtoneGamma, 0.25f, 3.0f);
 
-    for (size_t i = 0; i < px; ++i) {
-        size_t c = i * 3;
-        float r = std::max(0.0f, (outDisplayRgb.rgb[c]     * wbR - bp) * expGain);
-        float g = std::max(0.0f, (outDisplayRgb.rgb[c + 1] * wbG - bp) * expGain);
-        float b = std::max(0.0f, (outDisplayRgb.rgb[c + 2] * wbB - bp) * expGain);
+    parallelForRows(outDisplayRgb.height, [&](int y0, int y1) {
+        size_t pBegin = static_cast<size_t>(y0) * outDisplayRgb.width;
+        size_t pEnd = static_cast<size_t>(y1) * outDisplayRgb.width;
+        for (size_t i = pBegin; i < pEnd; ++i) {
+            size_t c = i * 3;
+            float r = std::max(0.0f, (outDisplayRgb.rgb[c]     * wbR - bp) * expGain);
+            float g = std::max(0.0f, (outDisplayRgb.rgb[c + 1] * wbG - bp) * expGain);
+            float b = std::max(0.0f, (outDisplayRgb.rgb[c + 2] * wbB - bp) * expGain);
 
-        // SCNR Green-Cast Removal (reduces green noise cast common in astrophotography)
-        if (params.scnrGreen > 0.001f) {
-            float avgRB = 0.5f * (r + b);
-            if (g > avgRB) {
-                g = g * (1.0f - params.scnrGreen) + avgRB * params.scnrGreen;
+            if (params.scnrGreen > 0.001f) {
+                float avgRB = 0.5f * (r + b);
+                if (g > avgRB) {
+                    g = g * (1.0f - params.scnrGreen) + avgRB * params.scnrGreen;
+                }
             }
-        }
 
-        // Color-preserving Asinh Stretch (lifts faint nebula/galaxy haze while keeping star cores colorful)
-        float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-        if (lum > 1e-7f) {
-            float stretchedLum = (params.asinhStretch > 0.05f)
-                ? (std::asinh(lum * asinhS) * invAsinhNorm)
-                : lum;
-            // Highlight protection rolloff
-            if (params.highlightProtect > 0.01f) {
-                float hp = params.highlightProtect;
-                stretchedLum = stretchedLum / (1.0f + hp * stretchedLum) * (1.0f + hp);
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            if (lum > 1e-7f) {
+                float stretchedLum = (params.asinhStretch > 0.05f)
+                    ? (std::asinh(lum * asinhS) * invAsinhNorm)
+                    : lum;
+                if (params.highlightProtect > 0.01f) {
+                    float hp = params.highlightProtect;
+                    stretchedLum = stretchedLum / (1.0f + hp * stretchedLum) * (1.0f + hp);
+                }
+                stretchedLum = std::pow(std::clamp(stretchedLum, 0.0f, 1.0f), invGamma);
+                float scale = stretchedLum / lum;
+                r *= scale;
+                g *= scale;
+                b *= scale;
             }
-            stretchedLum = std::pow(std::clamp(stretchedLum, 0.0f, 1.0f), invGamma);
-            float scale = stretchedLum / lum;
-            r *= scale;
-            g *= scale;
-            b *= scale;
-        }
 
-        // Soft highlight clamp preserving hue
-        float maxC = std::max({r, g, b, 1.0f});
-        if (maxC > 1.0f) {
-            r /= maxC; g /= maxC; b /= maxC;
-        }
+            float maxC = std::max({r, g, b, 1.0f});
+            if (maxC > 1.0f) {
+                r /= maxC; g /= maxC; b /= maxC;
+            }
 
-        outDisplayRgb.rgb[c]     = std::clamp(r, 0.0f, 1.0f);
-        outDisplayRgb.rgb[c + 1] = std::clamp(g, 0.0f, 1.0f);
-        outDisplayRgb.rgb[c + 2] = std::clamp(b, 0.0f, 1.0f);
-    }
+            outDisplayRgb.rgb[c]     = std::clamp(r, 0.0f, 1.0f);
+            outDisplayRgb.rgb[c + 1] = std::clamp(g, 0.0f, 1.0f);
+            outDisplayRgb.rgb[c + 2] = std::clamp(b, 0.0f, 1.0f);
+        }
+    });
 
     // 5. Star Reduction (non-linear domain, helps faint nebulae stand out)
     applyStarReduction(outDisplayRgb, params.starReduction);
@@ -557,45 +566,43 @@ void applyAstroEditPipeline(
     // 8. Final Contrast, Saturation & sRGB Gamma encoding
     float cFactor = 1.0f + params.contrast;
     float sat = std::clamp(params.saturation, 0.0f, 2.5f);
-    for (size_t i = 0; i < px; ++i) {
-        size_t c = i * 3;
-        float r = outDisplayRgb.rgb[c];
-        float g = outDisplayRgb.rgb[c + 1];
-        float b = outDisplayRgb.rgb[c + 2];
+    parallelForRows(outDisplayRgb.height, [&](int y0, int y1) {
+        size_t pBegin = static_cast<size_t>(y0) * outDisplayRgb.width;
+        size_t pEnd = static_cast<size_t>(y1) * outDisplayRgb.width;
+        for (size_t i = pBegin; i < pEnd; ++i) {
+            size_t c = i * 3;
+            float r = std::clamp((outDisplayRgb.rgb[c]     - 0.5f) * cFactor + 0.5f, 0.0f, 1.0f);
+            float g = std::clamp((outDisplayRgb.rgb[c + 1] - 0.5f) * cFactor + 0.5f, 0.0f, 1.0f);
+            float b = std::clamp((outDisplayRgb.rgb[c + 2] - 0.5f) * cFactor + 0.5f, 0.0f, 1.0f);
 
-        // S-curve contrast around midtones
-        auto applyContrast = [&](float v) {
-            return std::clamp((v - 0.5f) * cFactor + 0.5f, 0.0f, 1.0f);
-        };
-        r = applyContrast(r);
-        g = applyContrast(g);
-        b = applyContrast(b);
+            float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
+            r = std::clamp(lum + (r - lum) * sat, 0.0f, 1.0f);
+            g = std::clamp(lum + (g - lum) * sat, 0.0f, 1.0f);
+            b = std::clamp(lum + (b - lum) * sat, 0.0f, 1.0f);
 
-        // Saturation
-        float lum = 0.2126f * r + 0.7152f * g + 0.0722f * b;
-        r = std::clamp(lum + (r - lum) * sat, 0.0f, 1.0f);
-        g = std::clamp(lum + (g - lum) * sat, 0.0f, 1.0f);
-        b = std::clamp(lum + (b - lum) * sat, 0.0f, 1.0f);
-
-        // sRGB transfer curve
-        auto toSrgb = [](float v) {
-            return (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
-        };
-        outDisplayRgb.rgb[c]     = std::clamp(toSrgb(r), 0.0f, 1.0f);
-        outDisplayRgb.rgb[c + 1] = std::clamp(toSrgb(g), 0.0f, 1.0f);
-        outDisplayRgb.rgb[c + 2] = std::clamp(toSrgb(b), 0.0f, 1.0f);
-    }
+            auto toSrgb = [](float v) {
+                return (v <= 0.0031308f) ? (12.92f * v) : (1.055f * std::pow(v, 1.0f / 2.4f) - 0.055f);
+            };
+            outDisplayRgb.rgb[c]     = std::clamp(toSrgb(r), 0.0f, 1.0f);
+            outDisplayRgb.rgb[c + 1] = std::clamp(toSrgb(g), 0.0f, 1.0f);
+            outDisplayRgb.rgb[c + 2] = std::clamp(toSrgb(b), 0.0f, 1.0f);
+        }
+    });
 }
 
 void displayRgbToArgb8888(const ImageF32& displayImg, std::vector<uint32_t>& outArgb) {
     size_t px = displayImg.pixelCount();
     outArgb.resize(px);
-    for (size_t i = 0; i < px; ++i) {
-        uint32_t r = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3]     * 255.0f, 0.0f, 255.0f));
-        uint32_t g = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3 + 1] * 255.0f, 0.0f, 255.0f));
-        uint32_t b = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3 + 2] * 255.0f, 0.0f, 255.0f));
-        outArgb[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
-    }
+    parallelForRows(displayImg.height, [&](int y0, int y1) {
+        size_t pBegin = static_cast<size_t>(y0) * displayImg.width;
+        size_t pEnd = static_cast<size_t>(y1) * displayImg.width;
+        for (size_t i = pBegin; i < pEnd; ++i) {
+            uint32_t r = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3]     * 255.0f, 0.0f, 255.0f));
+            uint32_t g = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3 + 1] * 255.0f, 0.0f, 255.0f));
+            uint32_t b = static_cast<uint32_t>(std::clamp(displayImg.rgb[i * 3 + 2] * 255.0f, 0.0f, 255.0f));
+            outArgb[i] = 0xFF000000u | (r << 16) | (g << 8) | b;
+        }
+    });
 }
 
 void computeHistogram(const ImageF32& displayImg, std::vector<int32_t>& outHist1024) {

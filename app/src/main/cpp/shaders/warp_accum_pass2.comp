@@ -1,0 +1,69 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(push_constant) uniform Push {
+    int width;
+    int height;
+    float sigmaKappa;
+    float pad;
+    float h0, h1, h2;
+    float h3, h4, h5;
+    float h6, h7, h8;
+} pc;
+
+layout(std430, binding = 0) readonly buffer SrcBuf    { float srcRgb[]; };
+layout(std430, binding = 1) readonly buffer MeanBuf   { float p1Mean[]; };
+layout(std430, binding = 2) readonly buffer StdBuf    { float p1Std[];  };
+layout(std430, binding = 3) buffer P2SumBuf           { float p2Sum[];  };
+layout(std430, binding = 4) buffer P2WBuf             { float p2W[];    };
+
+void main() {
+    int x = int(gl_GlobalInvocationID.x);
+    int y = int(gl_GlobalInvocationID.y);
+    if (x >= pc.width || y >= pc.height) return;
+
+    float fxIn = float(x);
+    float fyIn = float(y);
+    float w = pc.h6 * fxIn + pc.h7 * fyIn + pc.h8;
+    if (abs(w) < 1e-9) return;
+    float sx = (pc.h0 * fxIn + pc.h1 * fyIn + pc.h2) / w;
+    float sy = (pc.h3 * fxIn + pc.h4 * fyIn + pc.h5) / w;
+
+    if (sx < 0.0 || sy < 0.0 || sx >= float(pc.width - 1) || sy >= float(pc.height - 1)) return;
+
+    int x0 = int(sx);
+    int y0 = int(sy);
+    float fx = sx - float(x0);
+    float fy = sy - float(y0);
+
+    uint i00 = (uint(y0) * uint(pc.width) + uint(x0)) * 3u;
+    uint i10 = i00 + 3u;
+    uint i01 = i00 + uint(pc.width) * 3u;
+    uint i11 = i01 + 3u;
+
+    float w00 = (1.0 - fx) * (1.0 - fy);
+    float w10 = fx * (1.0 - fy);
+    float w01 = (1.0 - fx) * fy;
+    float w11 = fx * fy;
+
+    float r = srcRgb[i00]      * w00 + srcRgb[i10]      * w10 + srcRgb[i01]      * w01 + srcRgb[i11]      * w11;
+    float g = srcRgb[i00 + 1u] * w00 + srcRgb[i10 + 1u] * w10 + srcRgb[i01 + 1u] * w01 + srcRgb[i11 + 1u] * w11;
+    float b = srcRgb[i00 + 2u] * w00 + srcRgb[i10 + 2u] * w10 + srcRgb[i01 + 2u] * w01 + srcRgb[i11 + 2u] * w11;
+
+    uint pIdx = uint(y) * uint(pc.width) + uint(x);
+    uint cIdx = pIdx * 3u;
+
+    float tr = max(p1Std[cIdx]      * pc.sigmaKappa, 0.004);
+    float tg = max(p1Std[cIdx + 1u] * pc.sigmaKappa, 0.004);
+    float tb = max(p1Std[cIdx + 2u] * pc.sigmaKappa, 0.004);
+
+    if (abs(r - p1Mean[cIdx])      <= tr &&
+        abs(g - p1Mean[cIdx + 1u]) <= tg &&
+        abs(b - p1Mean[cIdx + 2u]) <= tb) {
+        p2Sum[cIdx]      += r;
+        p2Sum[cIdx + 1u] += g;
+        p2Sum[cIdx + 2u] += b;
+        p2W[pIdx]        += 1.0;
+    }
+}

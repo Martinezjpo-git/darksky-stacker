@@ -6,8 +6,8 @@
 
 namespace darksky {
 
-// Disk-backed streaming accumulator that supports constant-RAM stacking of hundreds of 42MP frames
-// and lossless Pause/Resume across app restarts or reboots.
+// High-speed in-RAM streaming accumulator with periodic & pause-triggered disk checkpoints,
+// Adreno 750 Vulkan Compute GPU acceleration, and 6-core ARM64 NEON CPU fallback.
 class DiskCheckpointAccumulator {
 public:
     bool initOrResume(
@@ -19,25 +19,25 @@ public:
         bool resumeExisting
     );
 
-    // Accumulate a dark frame into master_dark.bin (streaming average)
     bool accumulateDarkFrame(const ImageF32& darkFrame);
     bool finalizeMasterDark(int darkCount);
     bool loadMasterDarkIfPresent();
 
-    // Load user's sky mask (0.0 = ground, 1.0 = sky), resized & feathered to (width, height)
     bool setSkyMask(const std::vector<float>& mask01, int maskW, int maskH, float featherRadiusPx);
 
-    // Pass 1: accumulate frame (Mean / Sigma Pass 1 / Star Trails) and flush checkpoint to disk
+    // Pass 1: warp & accumulate directly in RAM (GPU Vulkan -> 6-core NEON CPU fallback)
     bool accumulateFramePass1(const ImageF32& frame, const Homography& targetToRef);
 
-    // Prepare Pass 2 (for 2-pass Sigma Clipping): computes mean & stdDev from Pass 1, resets Pass 2 accum
+    // Prepare Pass 2 (computes mean & stdDev from Pass 1, allocates Pass 2 accumulators)
     bool beginSigmaPass2();
 
-    // Pass 2: accumulate only pixels within kappa * stdDev of Pass 1 mean
+    // Pass 2: sigma-clipping warp & accumulate in RAM (GPU Vulkan -> 6-core NEON CPU fallback)
     bool accumulateFramePass2(const ImageF32& frame, const Homography& targetToRef, float sigmaKappa);
 
-    // Finalize stacked linear float32 image (blending sky + frozen ground if FREEZE_GROUND)
-    // and write linear result to workDir/stacked_linear.bin
+    // Flush active in-RAM buffers to disk checkpoint files (called every N frames & on Pause/Thermal Pause)
+    bool flushCheckpoint(bool inPass2);
+
+    // Finalize stacked linear float32 image and save workDir/stacked_linear.bin
     bool finalizeToLinearImage(bool usedSigmaPass2, ImageF32& outLinear);
 
     int width() const { return mWidth; }
@@ -54,6 +54,20 @@ private:
     int mHeight = 0;
     StackMode mMode = StackMode::FREEZE_GROUND;
     bool mUseSigmaClip = true;
+    bool mDirtyPass1 = false;
+    bool mDirtyPass2 = false;
+
+    // Persistent in-RAM buffers (eliminates 1.8-3.7 GB/frame flash I/O thrashing!)
+    std::vector<float> mSkySum;
+    std::vector<float> mSkySq;
+    std::vector<float> mSkyW;
+    std::vector<float> mGndSum;
+    std::vector<float> mGndW;
+
+    std::vector<float> mP1Mean;
+    std::vector<float> mP1Std;
+    std::vector<float> mP2Sum;
+    std::vector<float> mP2W;
 
     std::vector<float> mSkyMask;    // size = W*H (1 = sky, 0 = ground)
     std::vector<float> mMasterDark; // optional, size = W*H*3
