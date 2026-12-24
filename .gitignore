@@ -16,3 +16,11 @@
 *.dex
 *.class
 *.log
+keystore.properties
+*.jks
+*.keystore
+client_secret*.json
+google-services.json
+__pycache__/
+.venv/
+*.weights.h5

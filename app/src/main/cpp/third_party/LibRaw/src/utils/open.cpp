@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
 
  LibRaw is free software; you can redistribute it and/or modify
@@ -174,7 +174,18 @@ int LibRaw::open_file(const char *fname)
       delete stream;
       return LIBRAW_IO_ERROR;
     }
-    if ((stream->size() > (INT64)LIBRAW_MAX_NONDNG_RAW_FILE_SIZE) 
+    bool checkcr3 = true;
+    if (stream->size() > 12ULL && imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+    {
+      unsigned char buffer[12];
+      INT64 pos = stream->tell();
+      stream->read(buffer, 12, 1);
+      stream->seek(pos, SEEK_SET);
+      if (!memcmp((unsigned char *)buffer + 4, "ftypcrx ", 8))
+        checkcr3 = false;
+    }
+
+    if (checkcr3 && (stream->size() > (INT64)LIBRAW_MAX_NONDNG_RAW_FILE_SIZE) 
 		&& (stream->size() > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE)
 		&& (stream->size() > (INT64)LIBRAW_MAX_CR3_RAW_FILE_SIZE)
 		)
@@ -213,7 +224,18 @@ int LibRaw::open_file(const wchar_t *fname)
       delete stream;
       return LIBRAW_IO_ERROR;
     }
-    if ((stream->size() > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
+    bool checkcr3 = true;
+    if (stream->size() > 12ULL && imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+    {
+      unsigned char buffer[12];
+      INT64 pos = stream->tell();
+      stream->read(buffer, 12, 1);
+      stream->seek(pos, SEEK_SET);
+      if (!memcmp((unsigned char *)buffer + 4, "ftypcrx ", 8))
+        checkcr3 = false;
+    }
+
+    if (checkcr3 && (stream->size() > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
 		&& (stream->size() > (INT64)LIBRAW_MAX_NONDNG_RAW_FILE_SIZE) &&
         (stream->size() > (INT64)LIBRAW_MAX_CR3_RAW_FILE_SIZE)
 		)
@@ -235,7 +257,14 @@ int LibRaw::open_buffer(const void *buffer, size_t size)
   if (!buffer || buffer == (const void *)-1)
     return LIBRAW_IO_ERROR;
 
-  if ((size > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
+  bool checkcr3 = true;
+  if (size > 12ULL && imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+  {
+	  if (!memcmp((unsigned char*)buffer + 4, "ftypcrx ", 8))
+		  checkcr3 = false;
+  }
+
+  if (checkcr3 && (size > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
 	  && (size > (INT64)LIBRAW_MAX_NONDNG_RAW_FILE_SIZE)
 	  	  && (size > (INT64)LIBRAW_MAX_CR3_RAW_FILE_SIZE)
 	  )
@@ -382,6 +411,8 @@ int LibRaw::open_bayer(const unsigned char *buffer, unsigned datalen,
   return LIBRAW_SUCCESS;
 }
 
+#ifdef USE_X3FTOOLS
+
 struct foveon_data_t
 {
   const char *make;
@@ -485,15 +516,30 @@ struct foveon_data_t
     {"Sigma", "sd Quattro H", 2752, 1840, 4000, 0, 2, 2748, 1834}, // half size
 };
 const int foveon_count = sizeof(foveon_data) / sizeof(foveon_data[0]);
+#endif
 
 int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
 {
+  if(caller_abi_version() > 0 && caller_abi_version() != LIBRAW_ABI_VERSION)
+    return LIBRAW_VERSION_MISMATCH;
 
   if (!stream)
     return ENOENT;
   if (!stream->valid())
     return LIBRAW_IO_ERROR;
-  if ((stream->size() > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
+
+  bool checkcr3 = true;
+  if (stream->size() > 12ULL && imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+  {
+    unsigned char buffer[12];
+    INT64 pos = stream->tell();
+    stream->read(buffer, 12, 1);
+    stream->seek(pos,SEEK_SET);
+    if (!memcmp((unsigned char *)buffer + 4, "ftypcrx ", 8))
+      checkcr3 = false;
+  }
+
+  if (checkcr3 && (stream->size() > (INT64)LIBRAW_MAX_DNG_RAW_FILE_SIZE) 
 	  && (stream->size() > (INT64)LIBRAW_MAX_NONDNG_RAW_FILE_SIZE) &&
       (stream->size() > (INT64)LIBRAW_MAX_CR3_RAW_FILE_SIZE)
 	  )
@@ -703,7 +749,8 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
 		  }
 		  else if (libraw_internal_data.unpacker_data.pana_encoding == 8)
 		  {
-			  if (libraw_internal_data.unpacker_data.pana8.stripe_count > 0)
+			  int tiles = libraw_internal_data.unpacker_data.pana8.tile_c * libraw_internal_data.unpacker_data.pana8.tile_r;
+            if (tiles > 0 && tiles <= 12)
 				  load_raw = &LibRaw::panasonicC8_load_raw;
 			  else
 				  imgdata.idata.raw_count = 0; // incorrect stripes count
@@ -1085,7 +1132,16 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
       )
         S.width = S.raw_width - 32;
     }
-
+	  if (load_raw == &LibRaw::sony_arw6_load_raw)
+	  {
+		  /* it would be great to get it via metadata */
+			C.black = 1024;
+			for (int c = 0; c < 6; c++)
+			  C.cblack[c] = 0;
+			C.maximum = 39002; // last curve item
+			for (int c = 0; c < 4; c++)
+				C.linear_max[c] = 32800;
+	  }
 
     // FIXME: it is possible that DNG contains 4x main frames + some previews; in this case imgdata.idata.raw_count will be greater than 4
 	if (makeIs(LIBRAW_CAMERAMAKER_Pentax) &&
@@ -1093,16 +1149,24 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
             imgdata.idata.raw_count == 4 &&
         (imgdata.rawparams.options & LIBRAW_RAWOPTIONS_PENTAX_PS_ALLFRAMES))
     {
-      imgdata.idata.raw_count = 1;
-      imgdata.idata.filters = 0;
-      imgdata.idata.colors = 4;
-      imgdata.sizes.top_margin+=2;
-      imgdata.sizes.left_margin+=2;
-      imgdata.sizes.width-=4;
-      imgdata.sizes.height-=4;
-      IO.mix_green = 1;
-      pentax_component_load_raw = load_raw;
-      load_raw = &LibRaw::pentax_4shot_load_raw;
+		int tcount = 0;
+      for (int i = 0; i < libraw_internal_data.identify_data.tiff_nifds && i < LIBRAW_IFD_MAXCOUNT; i++)
+        if (tiff_ifd[i].t_width == imgdata.sizes.raw_width && tiff_ifd[i].t_height == imgdata.sizes.raw_height &&
+            tiff_ifd[i].bps > 8 && tiff_ifd[i].samples == 1)
+          tcount++;
+	  if (tcount >= 4)
+	  {
+		  imgdata.idata.raw_count = 1;
+		  imgdata.idata.filters = 0;
+		  imgdata.idata.colors = 4;
+		  imgdata.sizes.top_margin += 2;
+		  imgdata.sizes.left_margin += 2;
+		  imgdata.sizes.width -= 4;
+		  imgdata.sizes.height -= 4;
+		  IO.mix_green = 1;
+		  pentax_component_load_raw = load_raw;
+		  load_raw = &LibRaw::pentax_4shot_load_raw;
+	  }
     }
 
 	if (!imgdata.idata.dng_version && makeIs(LIBRAW_CAMERAMAKER_Leaf) &&
@@ -1197,6 +1261,10 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
              MN.canon.multishot[1] > 0)
       imgdata.color.as_shot_wb_applied =
           LIBRAW_ASWB_APPLIED | LIBRAW_ASWB_CANON;
+	else if (makeIs(LIBRAW_CAMERAMAKER_Canon) &&
+			(imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CANON_CHECK_ASSHOT_CCT)
+			&& !MN.canon.AsShotCT)
+      imgdata.color.as_shot_wb_applied = LIBRAW_ASWB_APPLIED | LIBRAW_ASWB_CANON;
     else if (makeIs(LIBRAW_CAMERAMAKER_Nikon) &&
              MN.nikon.ExposureMode == 1)
       imgdata.color.as_shot_wb_applied =
@@ -1206,7 +1274,14 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
       imgdata.color.as_shot_wb_applied =
           LIBRAW_ASWB_APPLIED | LIBRAW_ASWB_PENTAX;
 	else if (makeIs(LIBRAW_CAMERAMAKER_Sony) && load_raw == &LibRaw::sony_ycbcr_load_raw)
+	{
 		imgdata.color.as_shot_wb_applied = LIBRAW_ASWB_APPLIED | LIBRAW_ASWB_SONY;
+		float amax = imgdata.color.as_shot_wb_corr[0];
+		for (int c = 1; c < 4; c++)
+			amax = MAX(amax, imgdata.color.as_shot_wb_corr[c]);
+		if (amax > 1.0001f && amax < 100.f)
+			imgdata.color.as_shot_wb_applied |= LIBRAW_ASWB_USE_CORRECTION;
+	}
     else
       imgdata.color.as_shot_wb_applied = 0;
 
@@ -1327,12 +1402,14 @@ int LibRaw::open_datastream(LibRaw_abstract_datastream *stream)
 	  if (profile_sz > 0LL && profile_sz < LIBRAW_MAX_PROFILE_SIZE_MB * 1024LL * 1024LL)
 	  {
         C.profile = calloc(size_t(profile_sz),1);
-        C.profile_length = unsigned(profile_sz);
+	C.profile_length = unsigned(profile_sz);
         ID.input->seek(ID.profile_offset, SEEK_SET);
         ID.input->read(C.profile, size_t(profile_sz), 1);
 	  }
-	  else
+	  else {
 		  C.profile = NULL;
+		  C.profile_length = 0;
+         }
     }
 
     SET_PROC_FLAG(LIBRAW_PROGRESS_IDENTIFY);

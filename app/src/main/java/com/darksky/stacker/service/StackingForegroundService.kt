@@ -210,7 +210,7 @@ class StackingForegroundService : Service() {
             }
             run.project = run.project.copy(width = w, height = h)
             if (run.project.mode == StackMode.FREEZE_GROUND) applySkyMask(run, reference)
-            if (!stackDarks(run, workDir, halfSize)) return pause(run, checkpoint = false)
+            if (!readCalibration(run, workDir, halfSize)) return pause(run, checkpoint = false)
 
             NativeStackerEngine.setReference(reference, run.project.thresholds, freshStack = !resume)
             if (!run.project.lightFrames[refIndex].pass1Done) {
@@ -316,21 +316,25 @@ class StackingForegroundService : Service() {
         else run.notice = "No clear horizon was found, so the whole frame was aligned as sky. Paint a mask and restack if there is a foreground."
     }
 
-    private suspend fun stackDarks(run: StackRun, workDir: String, halfSize: Boolean): Boolean {
-        val darks = run.project.darkFrames
-        if (darks.isEmpty() || File(workDir, "master_dark.bin").exists()) return true
-        run.project = run.project.copy(status = ProjectStatus.STACKING_DARKS)
-        run.startPhase()
-        var used = 0
-        val finished = forEachDecoded(darks.indices.toList(), run, { decode(darks[it], halfSize, isDark = true) }) { i, frame ->
-            if (frame != NO_FRAME && NativeStackerEngine.addDark(frame)) used++
-            run.project = run.project.copy(darksCompleted = i + 1)
-            run.frameDone("Reading dark ${i + 1} of ${darks.size}", canCheckpoint = false)
+    /** Averages the dark frames, then the flat frames. Returns false when paused halfway. */
+    private suspend fun readCalibration(run: StackRun, workDir: String, halfSize: Boolean): Boolean {
+        suspend fun read(frames: List<FrameItem>, master: String, kind: String, count: (Int) -> Unit, finish: () -> Boolean, unusable: String): Boolean {
+            if (frames.isEmpty() || File(workDir, master).exists()) return true
+            run.project = run.project.copy(status = ProjectStatus.STACKING_DARKS)
+            run.startPhase()
+            var used = 0
+            val finished = forEachDecoded(frames.indices.toList(), run, { decode(frames[it], halfSize, isDark = true) }) { i, frame ->
+                if (frame != NO_FRAME && NativeStackerEngine.addCalibration(frame)) used++
+                count(i + 1)
+                run.frameDone("Reading $kind ${i + 1} of ${frames.size}", canCheckpoint = false)
+            }
+            if (!finished) return false
+            if (used == 0) run.notice = "The $kind frames could not be used: they must be the same size as the photos."
+            else if (!finish()) run.notice = unusable
+            return true
         }
-        if (!finished) return false
-        if (used == 0) run.notice = "The dark frames could not be used: they must be the same size as the photos."
-        else NativeStackerEngine.finalizeMasterDark()
-        return true
+        return read(run.project.darkFrames, "master_dark.bin", "dark", { run.project = run.project.copy(darksCompleted = it) }, NativeStackerEngine::finalizeMasterDark, "The dark frames could not be saved.") &&
+            read(run.project.flatFrames, "master_flat.bin", "flat", { run.project = run.project.copy(flatsCompleted = it) }, NativeStackerEngine::finalizeMasterFlat, "The flat frames were too dark or too bright to use, so they were left out.")
     }
 
     private fun decode(item: FrameItem, halfSize: Boolean, isDark: Boolean = false, thresholds: QualityThresholds = QualityThresholds()): Long =

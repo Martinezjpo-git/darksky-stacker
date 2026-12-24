@@ -89,14 +89,15 @@ bool StackAccumulator::initOrResume(const std::string& workDir, int width, int h
     mPivot[0] = mPivot[1] = mPivot[2] = 0.0f;
 
     const size_t px = static_cast<size_t>(width) * height;
-    {
-        File dark(mWorkDir + "/master_dark.bin", O_RDONLY);
+    const auto loadMaster = [&](const char* name, Buffer<uint16_t>& master) {
+        File f(mWorkDir + name, O_RDONLY);
         struct stat st{};
-        if (dark.ok() && fstat(dark.fd, &st) == 0 && static_cast<size_t>(st.st_size) == px * 3 * sizeof(uint16_t)) {
-            mMasterDark.allocate(px * 3);
-            if (!dark.read(mMasterDark.data(), mMasterDark.bytes())) mMasterDark.release();
-        }
-    }
+        if (!f.ok() || fstat(f.fd, &st) != 0 || static_cast<size_t>(st.st_size) != px * 3 * sizeof(uint16_t)) return;
+        master.allocate(px * 3);
+        if (!f.read(master.data(), master.bytes())) master.release();
+    };
+    loadMaster("/master_dark.bin", mMasterDark);
+    loadMaster("/master_flat.bin", mFlatGain);
 
     if (resume && loadPass(passPath(workDir, false), false)) {
         struct stat st{};
@@ -265,43 +266,78 @@ void StackAccumulator::buildMaskPixels() {
     }, 4);
 }
 
-// --- Darks ---
-bool StackAccumulator::accumulateDark(const Frame& dark) {
-    if (dark.width != mWidth || dark.height != mHeight) return false;
-    if (mDarkSum.empty()) {
-        mDarkSum.zeroed(dark.rgb.size());
-        mDarkFrames = 0;
+// --- Darks and flats ---
+bool StackAccumulator::accumulateCalibration(const Frame& f) {
+    if (f.width != mWidth || f.height != mHeight) return false;
+    if (mCalSum.empty()) {
+        mCalSum.zeroed(f.rgb.size());
+        mCalFrames = 0;
     }
     parallelForRows(mHeight, [&](int y0, int y1) {
         const size_t b = static_cast<size_t>(y0) * mWidth * 3, e = static_cast<size_t>(y1) * mWidth * 3;
-        for (size_t i = b; i < e; ++i) mDarkSum[i] += static_cast<float>(dark.rgb[i]);
+        for (size_t i = b; i < e; ++i) mCalSum[i] += static_cast<float>(f.rgb[i]);
     });
-    ++mDarkFrames;
+    ++mCalFrames;
     return true;
 }
 
 bool StackAccumulator::finalizeMasterDark() {
-    if (mDarkFrames <= 0) return false;
-    mMasterDark.allocate(mDarkSum.size());
-    const float inv = 1.0f / mDarkFrames;
+    if (mCalFrames <= 0) return false;
+    mMasterDark.allocate(mCalSum.size());
+    const float inv = 1.0f / mCalFrames;
     parallelForRows(mHeight, [&](int y0, int y1) {
         const size_t b = static_cast<size_t>(y0) * mWidth * 3, e = static_cast<size_t>(y1) * mWidth * 3;
-        for (size_t i = b; i < e; ++i) mMasterDark[i] = static_cast<uint16_t>(static_cast<int>(mDarkSum[i] * inv + 0.5f));
+        for (size_t i = b; i < e; ++i) mMasterDark[i] = static_cast<uint16_t>(static_cast<int>(mCalSum[i] * inv + 0.5f));
     });
-    mDarkSum.release();
-    mDarkFrames = 0;
+    mCalSum.release();
+    mCalFrames = 0;
     File f(mWorkDir + "/master_dark.bin", O_WRONLY | O_CREAT | O_TRUNC);
     return f.ok() && f.write(mMasterDark.data(), mMasterDark.bytes());
 }
 
-void StackAccumulator::applyDark(Frame& frame) const {
-    if (mMasterDark.size() != frame.rgb.size()) return;
-    const int zero = static_cast<int>(kCodeZero + 0.5f);
+// Turns the averaged flats into a gain per pixel and channel: 1 at the centre, more where the lens or a
+// speck of dust lets less light through. The colour of the light they were taken in cancels out.
+bool StackAccumulator::finalizeMasterFlat() {
+    if (mCalFrames <= 0) return false;
+    const float inv = 1.0f / mCalFrames;
+    double centre[3] = {0, 0, 0};
+    size_t n = 0;
+    for (int y = mHeight * 15 / 32; y < mHeight * 17 / 32; y += 2) for (int x = mWidth * 15 / 32; x < mWidth * 17 / 32; x += 2, ++n) {
+        for (int c = 0; c < 3; ++c) centre[c] += mCalSum[(static_cast<size_t>(y) * mWidth + x) * 3 + c] * inv - kCodeZero;
+    }
+    bool usable = n > 0;
+    for (double& c : centre) { // too dark carries no information, burnt out hides the falloff
+        c /= std::max<size_t>(n, 1);
+        usable = usable && c > 0.01 * kLinearToCode && c < 0.98 * kLinearToCode;
+    }
+    if (usable) {
+        mFlatGain.allocate(mCalSum.size());
+        parallelForRows(mHeight, [&](int y0, int y1) {
+            for (int y = y0; y < y1; ++y) for (int x = 0; x < mWidth; ++x) for (int c = 0; c < 3; ++c) {
+                const size_t i = (static_cast<size_t>(y) * mWidth + x) * 3 + c;
+                const float v = std::max(mCalSum[i] * inv - kCodeZero, 1.0f);
+                mFlatGain[i] = static_cast<uint16_t>(std::clamp(static_cast<float>(centre[c]) / v, 0.25f, 8.0f) * kFlatUnit + 0.5f);
+            }
+        });
+    }
+    mCalSum.release();
+    mCalFrames = 0;
+    if (!usable) return false;
+    File f(mWorkDir + "/master_flat.bin", O_WRONLY | O_CREAT | O_TRUNC);
+    return f.ok() && f.write(mFlatGain.data(), mFlatGain.bytes());
+}
+
+void StackAccumulator::calibrate(Frame& frame) const {
+    const bool dark = mMasterDark.size() == frame.rgb.size(), flat = mFlatGain.size() == frame.rgb.size();
+    if (!dark && !flat) return;
+    const float zero = kCodeZero;
     parallelForRows(mHeight, [&](int y0, int y1) {
         const size_t b = static_cast<size_t>(y0) * mWidth * 3, e = static_cast<size_t>(y1) * mWidth * 3;
-        for (size_t i = b; i < e; ++i) {
-            frame.rgb[i] = static_cast<uint16_t>(std::clamp(static_cast<int>(frame.rgb[i]) - static_cast<int>(mMasterDark[i]) + zero, 0, 65535));
-        }
+        uint16_t* __restrict v = frame.rgb.data();
+        const uint16_t* __restrict d = mMasterDark.data();
+        const uint16_t* __restrict g = mFlatGain.data();
+        if (dark) for (size_t i = b; i < e; ++i) v[i] = static_cast<uint16_t>(static_cast<int>(std::min(std::max(static_cast<float>(v[i]) - static_cast<float>(d[i]) + zero, 0.0f), 65534.5f) + 0.5f));
+        if (flat) for (size_t i = b; i < e; ++i) v[i] = static_cast<uint16_t>(static_cast<int>(std::min(std::max((static_cast<float>(v[i]) - zero) * static_cast<float>(g[i]) * (1.0f / kFlatUnit) + zero, 0.0f), 65535.0f)));
     });
 }
 

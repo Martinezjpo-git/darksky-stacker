@@ -28,6 +28,29 @@ class SkyGrid(val values: FloatArray, val width: Int, val height: Int)
 
 data class EditorInfo(val previewWidth: Int, val previewHeight: Int, val fullWidth: Int, val fullHeight: Int)
 
+/** The finished picture: its size, and the affine map from its pixels to those of the stack. */
+class PictureFrame(val width: Int, val height: Int, private val m: DoubleArray) {
+    fun toStackX(x: Float, y: Float): Float = (m[0] * x + m[1] * y + m[2]).toFloat()
+    fun toStackY(x: Float, y: Float): Float = (m[3] * x + m[4] * y + m[5]).toFloat()
+
+    /** Stack to picture, as a, b, c, d, e, f: x' = ax + by + c, y' = dx + ey + f */
+    val inverse: FloatArray by lazy {
+        val det = m[0] * m[4] - m[1] * m[3]
+        val a = m[4] / det
+        val b = -m[1] / det
+        val d = -m[3] / det
+        val e = m[0] / det
+        floatArrayOf(a.toFloat(), b.toFloat(), (-(a * m[2] + b * m[5])).toFloat(), d.toFloat(), e.toFloat(), (-(d * m[2] + e * m[5])).toFloat())
+    }
+
+    fun sizeFor(longEdge: Int): Pair<Int, Int> {
+        val longest = maxOf(width, height)
+        if (longEdge <= 0 || longEdge >= longest) return width to height
+        fun scaled(v: Int) = Math.round(v.toDouble() * longEdge / longest).toInt().coerceAtLeast(1)
+        return scaled(width) to scaled(height)
+    }
+}
+
 /**
  * Kotlin face of the C++ engine. A decoded frame lives in native memory (up to 250 MB) and is passed around
  * as a handle; whoever decodes one must call [freeFrame].
@@ -52,8 +75,9 @@ object NativeStackerEngine {
     private external fun initSessionNative(workDir: String, reference: Long, stackMode: Int, useSigmaClip: Boolean, resume: Boolean): Boolean
     private external fun setSkyMaskNative(mask01: FloatArray, w: Int, h: Int, featherPx: Float): Boolean
     private external fun setReferenceNative(handle: Long, thresholds: FloatArray, freshStack: Boolean)
-    private external fun addDarkNative(handle: Long): Boolean
+    private external fun addCalibrationNative(handle: Long): Boolean
     private external fun finalizeMasterDarkNative(): Boolean
+    private external fun finalizeMasterFlatNative(): Boolean
     private external fun stackFrameNative(
         handle: Long, isReference: Boolean, autoDiscard: Boolean, overrideMode: Int, alignModel: Int, outTransform: DoubleArray
     ): FloatArray?
@@ -67,13 +91,20 @@ object NativeStackerEngine {
     private external fun saveFrameCacheNative(handle: Long, path: String): Boolean
     private external fun loadFrameCacheNative(path: String): Long
 
+    private external fun loadSkyNetNative(weights: ByteArray): Boolean
     private external fun openEditorNative(workDir: String, previewLongEdge: Int): IntArray?
     private external fun closeEditorNative()
     private external fun autoParamsNative(): FloatArray?
     private external fun renderPreviewNative(params: FloatArray, bitmap: Bitmap, outHist: IntArray?): Boolean
     private external fun renderRegionNative(params: FloatArray, x: Int, y: Int, w: Int, h: Int, reduce: Int, bitmap: Bitmap): Boolean
-    private external fun exportTiffNative(params: FloatArray, path: String): Boolean
-    private external fun exportBitmapNative(params: FloatArray, bitmap: Bitmap): Boolean
+    private external fun starCountNative(): Int
+    private external fun balanceNative(params: FloatArray, x: Float, y: Float, radius: Float): FloatArray?
+    private external fun geometryNative(params: FloatArray, width: Int, height: Int): DoubleArray?
+    private external fun exportTiffNative(params: FloatArray, longEdge: Int, path: String, tmpDir: String): Boolean
+    private external fun exportBitmapNative(params: FloatArray, longEdge: Int, bitmap: Bitmap, tmpDir: String): Boolean
+    private external fun exportFitsNative(path: String): Boolean
+    private external fun exportProgressNative(): Float
+    private external fun cancelExportNative()
 
     val threadCount: Int by lazy { threadCountNative() }
 
@@ -92,6 +123,21 @@ object NativeStackerEngine {
     val photoExtensions: Set<String> = rawExtensions + setOf("hif", "heif", "heic", "jpg", "jpeg", "png")
 
     fun isLikelyRaw(fileName: String): Boolean = fileName.substringAfterLast('.', "").lowercase() in rawExtensions
+
+    /**
+     * Whether the AI options can be used. The network ships inside the app as a small file and runs in the engine:
+     * nothing is downloaded and no picture leaves the phone.
+     */
+    @Volatile
+    private var netReady: Boolean? = null
+
+    fun loadSkyNet(context: Context): Boolean = netReady ?: try {
+        context.assets.open(SKY_NET).use { loadSkyNetNative(it.readBytes()) }
+    } catch (_: java.io.IOException) {
+        false
+    }.also { netReady = it }
+
+    private const val SKY_NET = "sky_net.bin"
 
     // --- Frames ---
 
@@ -193,8 +239,12 @@ object NativeStackerEngine {
     fun setReference(handle: Long, thresholds: QualityThresholds, freshStack: Boolean) =
         setReferenceNative(handle, thresholds.toNativeArray(), freshStack)
 
-    fun addDark(handle: Long): Boolean = addDarkNative(handle)
+    /** Adds a dark or a flat. Finish one kind before starting the other. */
+    fun addCalibration(handle: Long): Boolean = addCalibrationNative(handle)
     fun finalizeMasterDark(): Boolean = finalizeMasterDarkNative()
+
+    /** False when the flats are too dark or burnt out to say anything about the lens. */
+    fun finalizeMasterFlat(): Boolean = finalizeMasterFlatNative()
 
     fun stackFrame(handle: Long, isReference: Boolean, autoDiscard: Boolean, userOverrideKeep: Boolean?, alignment: AlignmentModel): FrameAnalysisResult {
         val transform = IDENTITY_TRANSFORM
@@ -257,8 +307,30 @@ object NativeStackerEngine {
     fun renderRegion(params: AstroEditParams, x: Int, y: Int, w: Int, h: Int, reduce: Int, bitmap: Bitmap): Boolean =
         renderRegionNative(params.toFloatArray(), x, y, w, h, reduce, bitmap)
 
-    fun exportTiff(params: AstroEditParams, path: String): Boolean = exportTiffNative(params.toFloatArray(), path)
+    /** Stars the editor knows one by one. */
+    fun starCount(): Int = starCountNative()
 
-    /** Draws the full-resolution result into [bitmap], which must be fullWidth x fullHeight. */
-    fun exportBitmap(params: AstroEditParams, bitmap: Bitmap): Boolean = exportBitmapNative(params.toFloatArray(), bitmap)
+    /** Red and blue gains that make the average star white, or null when there are too few stars. */
+    fun balanceFromStars(params: AstroEditParams): Pair<Float, Float>? = balanceNative(params.toFloatArray(), 0f, 0f, 0f)?.let { it[0] to it[1] }
+
+    /** Red and blue gains that make the sky around a point of the stack grey. */
+    fun balanceFromPoint(params: AstroEditParams, x: Float, y: Float, radius: Float): Pair<Float, Float>? =
+        balanceNative(params.toFloatArray(), x, y, radius)?.let { it[0] to it[1] }
+
+    /** Where the cropped and turned picture sits on the stack. Needs no open editor. */
+    fun frame(params: AstroEditParams, width: Int, height: Int): PictureFrame =
+        geometryNative(params.toFloatArray(), width, height)!!.let { PictureFrame(it[0].toInt(), it[1].toInt(), it.copyOfRange(2, 8)) }
+
+    /** [longEdge] 0 keeps every pixel. [tmpDir] needs room for the picture when it is turned or scaled. */
+    fun exportTiff(params: AstroEditParams, longEdge: Int, path: String, tmpDir: String): Boolean = exportTiffNative(params.toFloatArray(), longEdge, path, tmpDir)
+
+    /** Draws the finished picture into [bitmap], which must have the size [PictureFrame.sizeFor] gives. */
+    fun exportBitmap(params: AstroEditParams, longEdge: Int, bitmap: Bitmap, tmpDir: String): Boolean =
+        exportBitmapNative(params.toFloatArray(), longEdge, bitmap, tmpDir)
+
+    /** The unedited linear stack, for Siril, PixInsight and other desktop programs. */
+    fun exportFits(path: String): Boolean = exportFitsNative(path)
+
+    val exportProgress: Float get() = exportProgressNative()
+    fun cancelExport() = cancelExportNative()
 }

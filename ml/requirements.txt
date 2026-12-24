@@ -1,0 +1,8 @@
+keras>=3.8
+numpy
+opencv-python-headless
+h5py
+# and one of these to run it on:
+torch
+# tensorflow-cpu
+# jax

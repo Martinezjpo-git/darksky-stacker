@@ -101,132 +101,13 @@ data class FrameItem(
 
 enum class ProjectStatus(val label: String) {
     DRAFT("Ready"),
-    STACKING_DARKS("Reading darks"),
+    STACKING_DARKS("Reading calibration frames"),
     STACKING_PASS1("Stacking"),
     STACKING_PASS2("Removing satellites"),
     PAUSED("Paused"),
     THERMAL_PAUSED("Cooling down"),
     COMPLETED("Finished"),
     FAILED("Stopped")
-}
-
-data class AstroEditParams(
-    // Stretch & Tone
-    val exposure: Float = 0.0f,
-    val blackPoint: Float = 0.0f,
-    val asinhStretch: Float = 12.0f,
-    val midtoneGamma: Float = 1.0f,
-    val highlightProtect: Float = 0.35f,
-    val contrast: Float = 0.0f,
-    // Nebula & Star Detail
-    val lightPollution: Float = 0.65f,
-    val lpGridSmoothness: Float = 0.5f,
-    val nebulaHazeBoost: Float = 0.40f,
-    val deconvStrength: Float = 0.35f,
-    val deconvRadius: Float = 1.6f,
-    val deconvEllipticity: Float = 0.0f,
-    val deconvAngleDeg: Float = 0.0f,
-    val deconvIterations: Int = 6,
-    val starReduction: Float = 0.15f,
-    // Color & Astro Noise
-    val autoNeutralizeBg: Boolean = true,
-    val temperature: Float = 0.0f,
-    val tint: Float = 0.0f,
-    val saturation: Float = 1.15f,
-    val scnrGreen: Float = 0.35f,
-    val chromaDenoise: Float = 0.35f,
-    val lumaDenoise: Float = 0.15f,
-    // Landscape
-    val groundLift: Float = 0.0f
-) {
-    fun toFloatArray(): FloatArray = floatArrayOf(
-        exposure,
-        blackPoint,
-        asinhStretch,
-        midtoneGamma,
-        highlightProtect,
-        contrast,
-        lightPollution,
-        lpGridSmoothness,
-        nebulaHazeBoost,
-        deconvStrength,
-        deconvRadius,
-        deconvEllipticity,
-        deconvAngleDeg,
-        deconvIterations.toFloat(),
-        starReduction,
-        if (autoNeutralizeBg) 1f else 0f,
-        temperature,
-        tint,
-        saturation,
-        scnrGreen,
-        chromaDenoise,
-        lumaDenoise,
-        groundLift
-    )
-
-    companion object {
-        /** The stack as it came out, only encoded for the screen: the "before" in before/after. */
-        val UNEDITED = AstroEditParams(
-            asinhStretch = 0f, highlightProtect = 0f, lightPollution = 0f, nebulaHazeBoost = 0f, deconvStrength = 0f,
-            starReduction = 0f, autoNeutralizeBg = false, saturation = 1f, scnrGreen = 0f, chromaDenoise = 0f, lumaDenoise = 0f
-        )
-
-        fun fromFloatArray(a: FloatArray): AstroEditParams {
-            if (a.size < 22) return AstroEditParams()
-            return AstroEditParams(
-                exposure = a[0],
-                blackPoint = a[1],
-                asinhStretch = a[2],
-                midtoneGamma = a[3],
-                highlightProtect = a[4],
-                contrast = a[5],
-                lightPollution = a[6],
-                lpGridSmoothness = a[7],
-                nebulaHazeBoost = a[8],
-                deconvStrength = a[9],
-                deconvRadius = a[10],
-                deconvEllipticity = a[11],
-                deconvAngleDeg = a[12],
-                deconvIterations = a[13].toInt(),
-                starReduction = a[14],
-                autoNeutralizeBg = a[15] > 0.5f,
-                temperature = a[16],
-                tint = a[17],
-                saturation = a[18],
-                scnrGreen = a[19],
-                chromaDenoise = a[20],
-                lumaDenoise = a[21],
-                groundLift = a.getOrElse(22) { 0f }
-            )
-        }
-
-        fun deepNebulaPreset(base: AstroEditParams) = base.copy(
-            asinhStretch = (base.asinhStretch * 1.6f).coerceIn(12f, 95f),
-            nebulaHazeBoost = 0.80f,
-            starReduction = 0.35f,
-            saturation = 1.35f,
-            scnrGreen = 0.50f,
-            chromaDenoise = 0.45f
-        )
-
-        fun milkyWayCrispPreset(base: AstroEditParams) = base.copy(
-            contrast = 0.35f,
-            nebulaHazeBoost = 0.65f,
-            lightPollution = base.lightPollution.coerceAtLeast(0.80f),
-            deconvStrength = 0.45f,
-            saturation = 1.45f,
-            scnrGreen = 0.40f
-        )
-
-        fun naturalDarkSkyPreset(base: AstroEditParams) = base.copy(
-            asinhStretch = (base.asinhStretch * 0.70f).coerceIn(2f, 45f),
-            nebulaHazeBoost = 0.22f,
-            starReduction = 0.08f,
-            contrast = 0.08f,
-            saturation = 1.05f
-        )
-    }
 }
 
 data class StackProject(
@@ -247,6 +128,8 @@ data class StackProject(
     val lightFrames: List<FrameItem> = emptyList(),
     val darkFrames: List<FrameItem> = emptyList(),
     val darksCompleted: Int = 0,
+    val flatFrames: List<FrameItem> = emptyList(),
+    val flatsCompleted: Int = 0,
     val referenceIndex: Int = 0,
     val autoReference: Boolean = true,
     val status: ProjectStatus = ProjectStatus.DRAFT,
@@ -268,12 +151,13 @@ data class StackProject(
     val pendingOverrides: Int get() = lightFrames.count { it.pass1Done && it.isAccepted(autoDiscardBadFrames) != it.stacked && it.rejectReason != RejectReason.ALIGN_FAILED && it.rejectReason != RejectReason.DECODE_ERROR }
 
     val usesPass2: Boolean get() = useSigmaClip && mode != StackMode.STAR_TRAILS
-    val hasProgress: Boolean get() = darksCompleted > 0 || lightFrames.any { it.pass1Done }
+    val hasProgress: Boolean get() = darksCompleted > 0 || flatsCompleted > 0 || lightFrames.any { it.pass1Done }
 
     /** Ready to be stacked from scratch, keeping the photos, settings and manual frame choices. */
     fun reset(): StackProject = copy(
         lightFrames = lightFrames.map { it.withoutProgress() },
         darksCompleted = 0,
+        flatsCompleted = 0,
         sigmaPass2Started = false,
         width = 0,
         height = 0,
@@ -286,8 +170,8 @@ data class StackProject(
         if (lightFrames.isEmpty()) return 0f
         if (status == ProjectStatus.COMPLETED) return 1f
         val hasP2 = usesPass2
-        val totalUnits = darkFrames.size + lightFrames.size * (if (hasP2) 2 else 1)
-        val doneUnits = darksCompleted + pass1DoneCount + (if (hasP2) pass2DoneCount else 0)
+        val totalUnits = darkFrames.size + flatFrames.size + lightFrames.size * (if (hasP2) 2 else 1)
+        val doneUnits = darksCompleted + flatsCompleted + pass1DoneCount + (if (hasP2) pass2DoneCount else 0)
         return (doneUnits.toFloat() / totalUnits.coerceAtLeast(1)).coerceIn(0f, 1f)
     }
 }

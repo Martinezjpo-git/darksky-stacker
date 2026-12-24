@@ -29,6 +29,8 @@ fun NewStackScreen(
     onPickFiles: (List<Uri>) -> Unit,
     onPickDarks: (List<Uri>) -> Unit,
     onClearDarks: () -> Unit,
+    onPickFlats: (List<Uri>) -> Unit,
+    onClearFlats: () -> Unit,
     onPaintMask: () -> Unit,
     onStart: () -> Unit,
     onBack: () -> Unit
@@ -36,6 +38,7 @@ fun NewStackScreen(
     val folder = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocumentTree()) { it?.let(onPickFolder) }
     val files = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { if (it.isNotEmpty()) onPickFiles(it) }
     val darks = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { if (it.isNotEmpty()) onPickDarks(it) }
+    val flats = rememberLauncherForActivityResult(ActivityResultContracts.OpenMultipleDocuments()) { if (it.isNotEmpty()) onPickFlats(it) }
     var showDials by remember { mutableStateOf(false) }
     val n = draft.totalLightFrames
 
@@ -127,13 +130,9 @@ fun NewStackScreen(
                 }
             }
 
-            Section("Dark frames", hint = "Optional. Photos with the lens cap on, same exposure and ISO, to remove hot pixels.") {
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedButton(onClick = { darks.launch(arrayOf("*/*")) }, enabled = !busy) {
-                        Text(if (draft.darkFrames.isEmpty()) "Add dark frames" else "${draft.darkFrames.size} added")
-                    }
-                    if (draft.darkFrames.isNotEmpty()) TextButton(onClick = onClearDarks) { Text("Remove") }
-                }
+            Section("Calibration frames", hint = "Optional. They clean up what the camera and lens add.") {
+                CalibrationRow("Darks", "Lens cap on, same exposure and ISO. Removes hot pixels.", draft.darkFrames.size, busy, { darks.launch(arrayOf("*/*")) }, onClearDarks)
+                CalibrationRow("Flats", "An evenly lit white surface, same lens, focus and aperture. Removes dark corners and dust spots.", draft.flatFrames.size, busy, { flats.launch(arrayOf("*/*")) }, onClearFlats)
             }
 
             Section("Name") {
@@ -143,6 +142,18 @@ fun NewStackScreen(
             Expander("Fine-tune", showDials) { showDials = !showDials }
             AnimatedVisibility(showDials) { FineTune(draft, onChange) }
         }
+    }
+}
+
+@Composable
+private fun CalibrationRow(title: String, detail: String, count: Int, busy: Boolean, onAdd: () -> Unit, onClear: () -> Unit) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f).padding(end = 12.dp)) {
+            Text(title, style = MaterialTheme.typography.bodyLarge)
+            Text(detail, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (count > 0) TextButton(onClick = onClear) { Text("Remove $count") }
+        else OutlinedButton(onClick = onAdd, enabled = !busy) { Text("Add") }
     }
 }
 

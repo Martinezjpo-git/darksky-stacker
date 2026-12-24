@@ -23,12 +23,19 @@ add_executable(engine_tests
     engine_tests.cpp
     ${ENGINE}/astro_editor.cpp
     ${ENGINE}/block_pool.cpp
+    ${ENGINE}/editor_detail.cpp
+    ${ENGINE}/editor_export.cpp
+    ${ENGINE}/editor_finish.cpp
+    ${ENGINE}/editor_stars.cpp
     ${ENGINE}/raw_decoder.cpp
+    ${ENGINE}/sky_net.cpp
     ${ENGINE}/stack_accumulator.cpp
     ${ENGINE}/star_align.cpp
+    ${ENGINE}/star_catalog.cpp
 )
 target_include_directories(engine_tests PRIVATE ${ENGINE})
 target_compile_options(engine_tests PRIVATE -ffast-math -Wall -Wextra)
+target_compile_definitions(engine_tests PRIVATE SKY_NET_FILE="${CMAKE_CURRENT_SOURCE_DIR}/../app/src/main/assets/sky_net.bin")
 target_link_libraries(engine_tests PRIVATE raw)
 
 enable_testing()

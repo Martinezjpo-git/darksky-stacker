@@ -1,12 +1,15 @@
 #include "astro_editor.h"
+#include "edit_ops.h"
 #include "parallel_pool.h"
 #include "star_align.h"
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <cstdio>
 #include <memory>
+#include <mutex>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -14,173 +17,7 @@
 
 namespace darksky {
 
-namespace {
-
-constexpr float kR = 0.2126f, kG = 0.7152f, kB = 0.0722f;
-
-float percentile(std::vector<float>& v, float p) {
-    if (v.empty()) return 0.0f;
-    const size_t i = static_cast<size_t>(std::clamp(p, 0.0f, 1.0f) * (v.size() - 1));
-    std::nth_element(v.begin(), v.begin() + i, v.end());
-    return v[i];
-}
-
-template <typename Fn>
-void forRows(int h, Fn&& fn) { ParallelPool::instance().parallelFor(0, h, std::forward<Fn>(fn), 8); }
-
-void luminance(const Buffer<float> (&c)[3], int w, int h, float* out) {
-    forRows(h, [&](int y0, int y1) {
-        const float* __restrict r = c[0].data();
-        const float* __restrict g = c[1].data();
-        const float* __restrict b = c[2].data();
-        for (size_t i = static_cast<size_t>(y0) * w; i < static_cast<size_t>(y1) * w; ++i) out[i] = kR * r[i] + kG * g[i] + kB * b[i];
-    });
-}
-
-std::vector<float> gaussianKernel(float sigma) { // half kernel, k[0] is the centre
-    const int rad = std::max(1, static_cast<int>(std::ceil(sigma * 2.7f)));
-    std::vector<float> k(rad + 1);
-    float sum = 0.0f;
-    for (int i = 0; i <= rad; ++i) {
-        k[i] = std::exp(-0.5f * i * i / (sigma * sigma));
-        sum += i ? 2 * k[i] : k[i];
-    }
-    for (float& v : k) v /= sum;
-    return k;
-}
-
-// Separable Gaussian blur, edges replicated. Rows are combined whole so both passes vectorise.
-void gaussianBlur(const float* src, float* dst, int w, int h, float sigma) {
-    if (sigma < 0.3f) {
-        std::memcpy(dst, src, static_cast<size_t>(w) * h * sizeof(float));
-        return;
-    }
-    const std::vector<float> k = gaussianKernel(sigma);
-    const int rad = static_cast<int>(k.size()) - 1;
-    forRows(h, [&](int y0, int y1) {
-        std::vector<float> col(static_cast<size_t>(w) + 2 * rad);
-        for (int y = y0; y < y1; ++y) {
-            float* __restrict v = col.data() + rad;
-            const float* __restrict mid = src + static_cast<size_t>(y) * w;
-            for (int x = 0; x < w; ++x) v[x] = mid[x] * k[0];
-            for (int i = 1; i <= rad; ++i) {
-                const float* __restrict a = src + static_cast<size_t>(std::max(0, y - i)) * w;
-                const float* __restrict b = src + static_cast<size_t>(std::min(h - 1, y + i)) * w;
-                const float kk = k[i];
-                for (int x = 0; x < w; ++x) v[x] += (a[x] + b[x]) * kk;
-            }
-            for (int i = 1; i <= rad; ++i) { v[-i] = v[0]; v[w - 1 + i] = v[w - 1]; }
-            float* __restrict out = dst + static_cast<size_t>(y) * w;
-            for (int x = 0; x < w; ++x) out[x] = v[x] * k[0];
-            for (int i = 1; i <= rad; ++i) {
-                const float kk = k[i];
-                const float* l = v - i;
-                const float* r = v + i;
-                for (int x = 0; x < w; ++x) out[x] += (l[x] + r[x]) * kk;
-            }
-        }
-    });
-}
-
-struct Tap { int dx, dy; float w; };
-
-// Star shape for deconvolution. Round stars take the fast separable blur; trailed ones a rotated kernel.
-struct Psf {
-    bool round = true;
-    float sigma = 1.0f;
-    std::vector<Tap> taps;
-    int rad = 1;
-
-    Psf(float major, float ellipticity, float angleDeg) {
-        sigma = major;
-        round = ellipticity < 0.05f;
-        const float minor = std::max(std::min(major, 0.5f), major * std::sqrt(1.0f - ellipticity * ellipticity));
-        rad = std::max(1, static_cast<int>(std::ceil(major * (round ? 2.7f : 2.3f))));
-        if (round) return;
-        const float t = angleDeg * 3.14159265f / 180.0f, ct = std::cos(t), st = std::sin(t);
-        float sum = 0.0f;
-        for (int y = -rad; y <= rad; ++y) for (int x = -rad; x <= rad; ++x) {
-            const float a = (x * ct + y * st) / major, b = (-x * st + y * ct) / minor;
-            const float v = std::exp(-0.5f * (a * a + b * b));
-            if (v < 0.01f) continue;
-            taps.push_back({x, y, v});
-            sum += v;
-        }
-        for (Tap& p : taps) p.w /= sum;
-    }
-
-    void apply(const float* src, float* dst, int w, int h) const {
-        if (round) {
-            gaussianBlur(src, dst, w, h, sigma);
-            return;
-        }
-        forRows(h, [&](int y0, int y1) {
-            for (int y = y0; y < y1; ++y) {
-                float* __restrict out = dst + static_cast<size_t>(y) * w;
-                std::memset(out, 0, static_cast<size_t>(w) * sizeof(float));
-                for (const Tap& p : taps) {
-                    const float* __restrict row = src + static_cast<size_t>(std::clamp(y + p.dy, 0, h - 1)) * w;
-                    const int a = std::max(0, -p.dx), b = std::min(w, w - p.dx);
-                    for (int x = 0; x < a; ++x) out[x] += row[0] * p.w;
-                    for (int x = a; x < b; ++x) out[x] += row[x + p.dx] * p.w;
-                    for (int x = std::max(a, b); x < w; ++x) out[x] += row[w - 1] * p.w;
-                }
-            }
-        });
-    }
-};
-
-// Lookup over positive floats with constant relative precision: 128 steps per octave, interpolated.
-class LogLut {
-public:
-    template <typename Fn>
-    explicit LogLut(Fn&& fn) {
-        for (int i = 0; i <= kSize; ++i) mTable[i] = fn(valueAt(i));
-    }
-    float operator()(float x) const {
-        uint32_t bits;
-        std::memcpy(&bits, &x, 4);
-        const int i = static_cast<int>(bits >> 16) - kBase;
-        if (i < 0) return mTable[0];
-        if (i >= kSize) return mTable[kSize];
-        const float f = static_cast<float>(bits & 0xFFFF) * (1.0f / 65536.0f);
-        return mTable[i] + (mTable[i + 1] - mTable[i]) * f;
-    }
-
-private:
-    static constexpr int kBase = (127 - 22) << 7;  // 2^-22
-    static constexpr int kSize = 28 * 128;         // up to 2^6
-    static float valueAt(int i) {
-        const uint32_t bits = static_cast<uint32_t>(kBase + i) << 16;
-        float f;
-        std::memcpy(&f, &bits, 4);
-        return f;
-    }
-    std::array<float, kSize + 1> mTable;
-};
-
-// sRGB transfer curve, tabulated against sqrt(v) where it is nearly straight.
-struct SrgbLut {
-    static constexpr int kSize = 4096;
-    float t[kSize + 2];
-    SrgbLut() {
-        for (int i = 0; i <= kSize + 1; ++i) {
-            const double s = static_cast<double>(i) / kSize, v = s * s;
-            t[i] = static_cast<float>(v <= 0.0031308 ? 12.92 * v : 1.055 * std::pow(v, 1.0 / 2.4) - 0.055);
-        }
-    }
-    float operator()(float root) const { // root = sqrt(v), v in [0, 1]
-        const float p = root * kSize;
-        const int i = static_cast<int>(p);
-        return t[i] + (t[i + 1] - t[i]) * (p - i);
-    }
-};
-const SrgbLut& srgbLut() {
-    static const SrgbLut lut;
-    return lut;
-}
-
-} // namespace
+using namespace ops;
 
 // --- Tiles & I/O ---
 void AstroEditor::Tile::allocate(int width, int height) {
@@ -189,11 +26,14 @@ void AstroEditor::Tile::allocate(int width, int height) {
     for (auto& p : c) p.allocate(static_cast<size_t>(w) * h);
     sky.allocate(static_cast<size_t>(w) * h);
 }
-void AstroEditor::Tile::copyFrom(const Tile& o) {
+void AstroEditor::Tile::place(const Tile& o) {
     allocate(o.w, o.h);
     x0 = o.x0;
     y0 = o.y0;
     scale = o.scale;
+}
+void AstroEditor::Tile::copyFrom(const Tile& o) {
+    place(o);
     for (int k = 0; k < 3; ++k) std::memcpy(c[k].data(), o.c[k].data(), count() * sizeof(float));
     std::memcpy(sky.data(), o.sky.data(), count() * sizeof(float));
 }
@@ -218,6 +58,27 @@ bool AstroEditor::open(const std::string& workDir, int proxyLongEdge) {
     mWidth = dims[0];
     mHeight = dims[1];
 
+    // Everything after this relies on ordinary pixel values, so a damaged file is turned away here. The first
+    // preview has to read the whole file anyway.
+    std::atomic<bool> damaged{false};
+    forRows(mHeight, [&](int a, int b) {
+        const size_t line = static_cast<size_t>(mWidth) * 3;
+        for (int y = a; y < b && !damaged; ++y) {
+            const char* q = reinterpret_cast<const char*>(mPixels + y * line);
+            uint32_t largest = 0;
+            for (size_t i = 0; i < line; ++i) {
+                uint32_t v;
+                std::memcpy(&v, q + i * 4, 4);
+                largest = std::max(largest, v & 0x7FFFFFFFu);
+            }
+            if (largest >= 0x42800000u) damaged = true; // 64: a stack holds values around 0 to 1
+        }
+    });
+    if (damaged) {
+        close();
+        return false;
+    }
+
     mMask = MaskMap{};
     if (FILE* f = std::fopen((workDir + "/sky_mask.map").c_str(), "rb")) {
         int32_t md[2] = {0, 0};
@@ -231,7 +92,7 @@ bool AstroEditor::open(const std::string& workDir, int proxyLongEdge) {
     }
 
     const int longest = std::max(mWidth, mHeight);
-    loadTile(0, 0, mWidth, mHeight, std::max(1, (longest + proxyLongEdge / 2) / proxyLongEdge), mProxy);
+    loadTile(0, 0, mWidth, mHeight, std::max(1, (longest + proxyLongEdge / 2) / proxyLongEdge), false, mProxy);
     return true;
 }
 
@@ -241,39 +102,60 @@ void AstroEditor::close() {
     mPixels = nullptr;
     mWidth = mHeight = 0;
     mProxy = Tile{};
-    mStageA = Tile{};
-    mStageB = Tile{};
-    mKeyStats.clear();
-    mKeyA.clear();
-    mKeyB.clear();
-    mHaze.clear();
+    mLinear = Tile{};
+    mStarless = Tile{};
+    mClean = Tile{};
+    mVerdict = Verdict{};
+    mSkyToned = Tile{};
+    mStarToned = Tile{};
+    for (auto* k : {&mKeyLens, &mKeyStats, &mKeyLinear, &mKeyVerdict, &mKeyStarless, &mKeyClean, &mKeyToned}) k->clear();
+    for (auto* m : {&mHaze, &mMid, &mRed, &mRough}) *m = SkyMap{};
+    mCatalog.clear();
+    mCatalogDone = false;
+    for (int c = 0; c < 3; ++c) { mRowBand[c].clear(); mColBand[c].clear(); }
+    mNoise.clear();
     mMask = MaskMap{};
 }
 
-void AstroEditor::loadTile(int x, int y, int w, int h, int scale, Tile& t) const {
+void AstroEditor::loadTile(int x, int y, int w, int h, int scale, bool fixHot, Tile& t) const {
     t.x0 = x;
     t.y0 = y;
     t.scale = scale;
     t.allocate(std::max(1, w / scale), std::max(1, h / scale));
     const float norm = 1.0f / static_cast<float>(scale * scale);
+    const int span = t.w * scale;
     forRows(t.h, [&](int a, int b) {
+        std::vector<float> fixed(fixHot ? static_cast<size_t>(span) * 3 : 0);
         for (int ty = a; ty < b; ++ty) {
             float* __restrict d0 = &t.c[0][static_cast<size_t>(ty) * t.w];
             float* __restrict d1 = &t.c[1][static_cast<size_t>(ty) * t.w];
             float* __restrict d2 = &t.c[2][static_cast<size_t>(ty) * t.w];
-            const float* s = mPixels + (static_cast<size_t>(y + ty * scale) * mWidth + x) * 3;
-            if (scale == 1) {
-                for (int i = 0; i < t.w; ++i) { d0[i] = s[i * 3]; d1[i] = s[i * 3 + 1]; d2[i] = s[i * 3 + 2]; }
-                continue;
-            }
             std::fill(d0, d0 + t.w, 0.0f);
             std::fill(d1, d1 + t.w, 0.0f);
             std::fill(d2, d2 + t.w, 0.0f);
-            for (int r = 0; r < scale; ++r, s += static_cast<size_t>(mWidth) * 3) {
-                const float* q = s;
-                for (int i = 0; i < t.w; ++i) for (int k = 0; k < scale; ++k, q += 3) { d0[i] += q[0]; d1[i] += q[1]; d2[i] += q[2]; }
+            for (int r = 0; r < scale; ++r) {
+                const int sy = y + ty * scale + r;
+                const float* s = mPixels + (static_cast<size_t>(sy) * mWidth + x) * 3;
+                if (fixHot) {
+                    // A pixel that stands far outside its eight neighbours is a sensor fault; a star is wider.
+                    std::memcpy(fixed.data(), s, fixed.size() * sizeof(float));
+                    if (sy > 0 && sy < mHeight - 1) {
+                        const ptrdiff_t up = -static_cast<ptrdiff_t>(mWidth) * 3, down = static_cast<ptrdiff_t>(mWidth) * 3;
+                        for (int i = x > 0 ? 0 : 3, end = (x + span < mWidth ? span : span - 1) * 3; i < end; ++i) {
+                            const float* q = s + i;
+                            const float n[8] = {q[up - 3], q[up], q[up + 3], q[-3], q[3], q[down - 3], q[down], q[down + 3]};
+                            float lo = n[0], hi = n[0], sum = n[0];
+                            for (int k = 1; k < 8; ++k) { lo = std::min(lo, n[k]); hi = std::max(hi, n[k]); sum += n[k]; }
+                            const float mean = sum * 0.125f;
+                            if (*q - mean > 4.0f * (hi - mean) + 1e-5f || mean - *q > 4.0f * (mean - lo) + 1e-5f) fixed[i] = mean;
+                        }
+                    }
+                    s = fixed.data();
+                }
+                if (scale == 1) for (int i = 0; i < t.w; ++i) { d0[i] = s[i * 3]; d1[i] = s[i * 3 + 1]; d2[i] = s[i * 3 + 2]; }
+                else for (int i = 0; i < t.w; ++i) for (int k = 0; k < scale; ++k, s += 3) { d0[i] += s[0]; d1[i] += s[1]; d2[i] += s[2]; }
             }
-            for (int i = 0; i < t.w; ++i) { d0[i] *= norm; d1[i] *= norm; d2[i] *= norm; }
+            if (scale > 1) for (int i = 0; i < t.w; ++i) { d0[i] *= norm; d1[i] *= norm; d2[i] *= norm; }
         }
     });
 }
@@ -301,8 +183,9 @@ void AstroEditor::maskRow(const Tile& t, int y, float* out) const {
 }
 
 // --- Measurements ---
-void AstroEditor::updateStats(const EditParams& p) {
-    const std::vector<float> key = {p.lightPollution, p.lpGridSmoothness};
+void AstroEditor::updateStats(const EditParams& p, const std::vector<float>& lensKey) {
+    std::vector<float> key = lensKey;
+    key.insert(key.end(), {p.lightPollution, p.lpGridSmoothness});
     if (key == mKeyStats) return;
     mKeyStats = key;
     mStats = SkyStats{};
@@ -361,6 +244,7 @@ void AstroEditor::updateStats(const EditParams& p) {
             }
             std::memcpy(g, t, sizeof t);
         }
+        mStats.rawSky += *std::max_element(g, g + kGridX * kGridY) / 3.0f;
         mStats.keep[c] = *std::min_element(g, g + kGridX * kGridY) * 0.2f;
     }
 
@@ -386,6 +270,7 @@ void AstroEditor::updateStats(const EditParams& p) {
     for (int c = 0; c < 3; ++c) level[c] = percentile(vals[c], 0.25f);
     const float target = std::min({level[0], level[1], level[2]});
     for (int c = 0; c < 3; ++c) mStats.cast[c] = level[c] - target;
+    mStats.darkSky = target;
 }
 
 EditParams AstroEditor::autoParams() {
@@ -394,11 +279,11 @@ EditParams AstroEditor::autoParams() {
 
     // How uneven is the sky? A strong gradient needs strong removal; a flat one should be left alone.
     p.lightPollution = 1.0f;
-    updateStats(p);
+    updateStats(p, mKeyLens);
     float lo = 1e9f, hi = 0.0f;
     for (float v : mStats.grid[1]) { lo = std::min(lo, v); hi = std::max(hi, v); }
     p.lightPollution = std::clamp(0.55f + 0.6f * (hi - lo) / std::max(hi, 1e-5f), 0.55f, 0.95f);
-    updateStats(p);
+    updateStats(p, mKeyLens);
 
     Tile t;
     t.copyFrom(mProxy);
@@ -434,6 +319,11 @@ EditParams AstroEditor::autoParams() {
     p.nebulaHazeBoost = 0.45f;
     p.contrast = 0.05f;
     p.saturation = 1.25f;
+    p.starReduction = 0.25f;
+    // A dense field drowns the Milky Way in specks: keep about 4000 stars, the brightest ones
+    ensureCatalog();
+    const double listed = static_cast<double>(mCatalog.stars().size());
+    if (listed > 4000.0) p.starThin = static_cast<float>(std::round((1.0 - std::log(4000.0) / std::log(listed)) / 0.85 * 100.0) / 100.0);
 
     // Lift a dark foreground towards the sky, but leave it darker than the sky.
     if (ground.size() > 200) p.groundLift = std::clamp(std::round(std::log2(std::max(1e-6f, 0.55f * mid) / std::max(1e-6f, percentile(ground, 0.5f))) * 10) / 10, 0.0f, 2.5f);
@@ -491,9 +381,9 @@ void AstroEditor::weighSky(Tile& t) const {
                 if (m[x] <= 0.004f || m[x] >= 0.996f) continue;
                 const float l = kR * t.c[0][row + x] + kG * t.c[1][row + x] + kB * t.c[2][row + x];
                 const float behind = kR * model[0][x] + kG * model[1][x] + kB * model[2][x];
-                const float s = std::clamp((l / std::max(behind, 1e-5f) - 0.40f) / 0.30f, 0.0f, 1.0f);
-                const float byLook = s * s * (3.0f - 2.0f * s), trust = std::clamp((m[x] - 0.75f) * 4.0f, 0.0f, 1.0f);
-                m[x] = byLook + (m[x] - byLook) * trust;
+                const float ratio = l / std::max(behind, 1e-5f), byLook = smoothstep(0.40f, 0.70f, ratio), trust = std::clamp((m[x] - 0.75f) * 4.0f, 0.0f, 1.0f);
+                // A pixel half hill and half sky holds half the sky's light: never count it as more sky than that
+                m[x] = std::min(byLook + (m[x] - byLook) * trust, std::max(0.0f, ratio * 1.04f));
             }
         }
     });
@@ -517,7 +407,7 @@ void AstroEditor::removeLightPollution(Tile& t, const EditParams& p) const {
 
 // Richardson-Lucy on luminance, with a damped ratio and a gate that leaves the sky background alone.
 void AstroEditor::deconvolve(Tile& t, const EditParams& p) const {
-    if (p.deconvStrength <= 0.01f || p.deconvIterations <= 0) return;
+    if (p.deconvStrength <= 0.01f || p.deconvIterations < 1.0f) return;
     const float sigma = std::clamp(p.deconvRadius, 0.6f, 6.0f) / t.scale;
     if (sigma < 0.45f) return; // finer than this view can show; visible at 1:1 and in the export
 
@@ -533,13 +423,17 @@ void AstroEditor::deconvolve(Tile& t, const EditParams& p) const {
     each([&](size_t a, size_t b) { for (size_t i = a; i < b; ++i) est[i] = lum[i] = std::max(lum[i], 0.0f); });
 
     // A centred Gaussian is its own mirror image, so the same kernel serves both convolutions.
-    for (int it = 0; it < std::clamp(p.deconvIterations, 1, 12); ++it) {
-        psf.apply(est.data(), conv.data(), t.w, t.h);
-        each([&](size_t a, size_t b) {
-            for (size_t i = a; i < b; ++i) conv[i] = std::min(std::max((lum[i] + eps) / (conv[i] + eps), 0.4f), 2.5f);
+    for (int it = 0; it < std::clamp(static_cast<int>(p.deconvIterations), 1, 12); ++it) {
+        psf.apply(est.data(), conv.data(), t.w, t.h, [&](size_t a, size_t b) {
+            const float* __restrict l = lum.data();
+            float* __restrict q = conv.data();
+            for (size_t i = a; i < b; ++i) q[i] = std::min(std::max((l[i] + eps) / (q[i] + eps), 0.4f), 2.5f);
         });
-        psf.apply(conv.data(), corr.data(), t.w, t.h);
-        each([&](size_t a, size_t b) { for (size_t i = a; i < b; ++i) est[i] *= corr[i]; });
+        psf.apply(conv.data(), corr.data(), t.w, t.h, [&](size_t a, size_t b) {
+            const float* __restrict q = corr.data();
+            float* __restrict e = est.data();
+            for (size_t i = a; i < b; ++i) e[i] *= q[i];
+        });
     }
     const float strength = std::clamp(p.deconvStrength, 0.0f, 1.0f), lo = floorL * 1.15f, inv = 1.0f / std::max(0.01f, floorL * 2.0f);
     each([&](size_t a, size_t b) {
@@ -556,7 +450,7 @@ void AstroEditor::deconvolve(Tile& t, const EditParams& p) const {
 }
 
 void AstroEditor::neutralise(Tile& t, const EditParams& p) const {
-    if (!p.autoNeutralizeBg) return;
+    if (p.autoNeutralizeBg < 0.5f) return;
     forRows(t.h, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
             const float* __restrict weight = &t.sky[static_cast<size_t>(y) * t.w];
@@ -568,17 +462,135 @@ void AstroEditor::neutralise(Tile& t, const EditParams& p) const {
     });
 }
 
+// --- Lens and sensor faults ---
+void AstroEditor::measureBanding() {
+    if (!mRowBand[0].empty()) return;
+    // The median of a row, less the medians around it, is the offset that row was read out with. Sky only.
+    auto profile = [&](int lines, int length, auto&& valueAt, auto&& skyAt, std::vector<float> (&out)[3]) {
+        for (auto& v : out) v.assign(lines, 0.0f);
+        std::vector<uint8_t> valid(lines, 0);
+        const int step = std::max(1, length / 1500);
+        ParallelPool::instance().parallelFor(0, lines, [&](int a, int b) {
+            std::vector<float> v[3];
+            for (int i = a; i < b; ++i) {
+                for (auto& k : v) k.clear();
+                for (int j = i % step; j < length; j += step) {
+                    if (!skyAt(i, j)) continue;
+                    const float* q = valueAt(i, j);
+                    for (int c = 0; c < 3; ++c) v[c].push_back(q[c]);
+                }
+                if (v[0].size() < 200) continue;
+                valid[i] = 1;
+                for (int c = 0; c < 3; ++c) out[c][i] = percentile(v[c], 0.45f);
+            }
+        }, 8);
+        constexpr int kSpan = 24;
+        for (auto& v : out) {
+            std::vector<float> around, res(lines, 0.0f);
+            for (int i = 0; i < lines; ++i) {
+                if (!valid[i]) continue;
+                around.clear();
+                for (int k = -kSpan; k <= kSpan; ++k) if (i + k >= 0 && i + k < lines && i - k >= 0 && i - k < lines && valid[i + k] && valid[i - k]) around.push_back(v[i + k]);
+                if (around.size() > kSpan) res[i] = v[i] - percentile(around, 0.5f);
+            }
+            v.swap(res);
+        }
+    };
+    const bool all = mMask.empty();
+    profile(mHeight, mWidth, [&](int y, int x) { return mPixels + (static_cast<size_t>(y) * mWidth + x) * 3; },
+            [&](int y, int x) { return all || mMask.sample((x + 0.5f) / mWidth, (y + 0.5f) / mHeight) > 0.95f; }, mRowBand);
+    profile(mWidth, mHeight, [&](int x, int y) { return mPixels + (static_cast<size_t>(y) * mWidth + x) * 3; },
+            [&](int x, int y) { return all || mMask.sample((x + 0.5f) / mWidth, (y + 0.5f) / mHeight) > 0.95f; }, mColBand);
+}
+
+void AstroEditor::correctLens(Tile& t, const EditParams& p) const {
+    const bool band = p.banding > 0.01f && !mRowBand[0].empty(), corners = std::fabs(p.vignetteFix) > 0.005f;
+    if (!band && !corners) return;
+    const float cx = mWidth * 0.5f, cy = mHeight * 0.5f, inv = 1.0f / (cx * cx + cy * cy);
+    std::vector<float> cols[3];
+    auto average = [&](const std::vector<float>& v, int at) {
+        float s = 0.0f;
+        for (int k = 0; k < t.scale; ++k) s += v[std::min<size_t>(at + k, v.size() - 1)];
+        return s / t.scale * p.banding;
+    };
+    if (band) for (int c = 0; c < 3; ++c) {
+        cols[c].resize(t.w);
+        for (int x = 0; x < t.w; ++x) cols[c][x] = average(mColBand[c], t.x0 + x * t.scale);
+    }
+    forRows(t.h, [&](int y0, int y1) {
+        std::vector<float> mask(t.w);
+        for (int y = y0; y < y1; ++y) {
+            const size_t row = static_cast<size_t>(y) * t.w;
+            if (band) {
+                maskRow(t, y, mask.data());
+                for (int c = 0; c < 3; ++c) {
+                    const float off = average(mRowBand[c], t.y0 + y * t.scale);
+                    float* __restrict d = &t.c[c][row];
+                    for (int x = 0; x < t.w; ++x) d[x] -= (off + cols[c][x]) * mask[x];
+                }
+            }
+            if (corners) {
+                const float dy = t.y0 + (y + 0.5f) * t.scale - cy;
+                for (int x = 0; x < t.w; ++x) {
+                    const float dx = t.x0 + (x + 0.5f) * t.scale - cx, r2 = (dx * dx + dy * dy) * inv;
+                    const float g = 1.0f + p.vignetteFix * r2 * (1.0f + 0.8f * r2);
+                    t.c[0][row + x] *= g; t.c[1][row + x] *= g; t.c[2][row + x] *= g;
+                }
+            }
+        }
+    });
+}
+
+// --- Stretch ---
+namespace {
+
+// Generalised hyperbolic stretch (Payne & Cranfield): strongest around `focus`, shaped by b.
+struct Hyperbolic {
+    double d, b, focus, lo, span;
+    Hyperbolic(double strength, double shape, double at) : d(strength), b(shape), focus(at), lo(0), span(1) {
+        lo = raw(0.0);
+        span = std::max(raw(1.0) - lo, 1e-9);
+    }
+    double half(double x) const { // x >= 0
+        if (std::fabs(b + 1.0) < 1e-4) return std::log1p(d * x);
+        if (std::fabs(b) < 1e-4) return 1.0 - std::exp(-d * x);
+        if (b < 0) return (1.0 - std::pow(1.0 - b * d * x, (b + 1.0) / b)) / (b + 1.0);
+        return 1.0 - std::pow(1.0 + b * d * x, -1.0 / b);
+    }
+    double raw(double x) const { return x >= focus ? half(x - focus) : -half(focus - x); }
+    double operator()(double x) const { return (raw(x) - lo) / span; }
+};
+
+} // namespace
+
 void AstroEditor::tone(Tile& t, const EditParams& p) const {
     const float gain = std::exp2(p.exposure), ground = std::exp2(p.groundLift);
-    const float wr = 1.0f + p.temperature * 0.35f, wg = 1.0f - p.tint * 0.25f, wb = 1.0f - p.temperature * 0.35f;
+    const float wr = (1.0f + p.temperature * 0.35f) * p.wbRed, wg = 1.0f - p.tint * 0.25f, wb = (1.0f - p.temperature * 0.35f) * p.wbBlue;
+    const float gr = 1.0f + p.groundWarmth * 0.35f, gb = 1.0f - p.groundWarmth * 0.35f;
     const float bp = std::clamp(p.blackPoint, 0.0f, 0.4f);
     const float s = std::max(0.001f, p.asinhStretch), norm = 1.0f / std::asinh(s);
-    const float invGamma = 1.0f / std::clamp(p.midtoneGamma, 0.25f, 3.0f);
+    const float invGamma = 1.0f / std::clamp(p.midtoneGamma, 0.25f, 3.0f), white = 1.0f / std::clamp(p.whitePoint, 0.05f, 1.0f);
+
+    // Switching the kind of stretch keeps the sky as bright as it was and changes everything around it.
+    const float sky = std::clamp((mStats.skyLum - bp) * gain, 1e-4f, 0.5f);
+    const double shape = std::clamp(p.ghsShape, -4.0f, 12.0f), focus = std::clamp(p.ghsFocus * sky, 0.0f, 0.9f);
+    double strength = 0.0;
+    if (p.stretchType > 0.5f && p.asinhStretch > 0.05f) {
+        const double want = std::asinh(sky * s) * norm;
+        double a = 0.0, b = 14.0; // log of the strength
+        for (int i = 0; i < 40; ++i) {
+            const double m = 0.5 * (a + b);
+            (Hyperbolic(std::expm1(m), shape, focus)(sky) < want ? a : b) = m;
+        }
+        strength = std::expm1(b);
+    }
+    const Hyperbolic hyper(std::max(strength, 1e-6), shape, focus);
     // Colour is preserved by scaling all channels with one factor that depends on luminance alone.
     const LogLut factor([&](float l) {
-        float v = p.asinhStretch > 0.05f ? std::asinh(l * s) * norm : l;
+        float v = strength > 0.0 ? static_cast<float>(hyper(std::min(l, 1.0f))) : p.asinhStretch > 0.05f ? std::asinh(l * s) * norm : l;
+        v = std::max(v, 0.0f);
         if (p.highlightProtect > 0.01f) v = v / (1.0f + p.highlightProtect * v) * (1.0f + p.highlightProtect);
-        return std::pow(std::clamp(v, 0.0f, 1.0f), invGamma) / l;
+        return std::pow(std::clamp(v * white, 0.0f, 1.0f), invGamma) / l;
     });
     forRows(t.h, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
@@ -589,9 +601,9 @@ void AstroEditor::tone(Tile& t, const EditParams& p) const {
             float* __restrict B = &t.c[2][row];
             for (int x = 0; x < t.w; ++x) {
                 const float m = weight[x], black = bp * m, k = gain * (m + (1.0f - m) * ground);
-                float r = std::max(0.0f, (R[x] * wr - black) * k);
+                float r = std::max(0.0f, (R[x] * wr * (gr + (1.0f - gr) * m) - black) * k);
                 float g = std::max(0.0f, (G[x] * wg - black) * k);
-                float b = std::max(0.0f, (B[x] * wb - black) * k);
+                float b = std::max(0.0f, (B[x] * wb * (gb + (1.0f - gb) * m) - black) * k);
                 g -= std::max(0.0f, g - 0.5f * (r + b)) * p.scnrGreen;
                 const float l = kR * r + kG * g + kB * b;
                 const float f = l > 1e-7f ? factor(l) : 0.0f;
@@ -603,233 +615,196 @@ void AstroEditor::tone(Tile& t, const EditParams& p) const {
     });
 }
 
-void AstroEditor::reduceStars(Tile& t, const EditParams& p) const {
-    if (p.starReduction <= 0.01f) return;
-    // The neighbourhood is a fixed fraction of the picture so every zoom level shrinks stars alike.
-    const int rad = std::clamp(static_cast<int>(std::lround(std::max(mWidth, mHeight) / 1600.0f / t.scale)), 1, 6);
+// --- The neural network ---
+namespace {
+std::mutex gNetMutex;
+std::shared_ptr<const SkyNet> gNet;
+std::shared_ptr<const SkyNet> net() {
+    std::lock_guard<std::mutex> lock(gNetMutex);
+    return gNet;
+}
+} // namespace
+
+void AstroEditor::setNet(std::shared_ptr<const SkyNet> n) {
+    std::lock_guard<std::mutex> lock(gNetMutex);
+    gNet = std::move(n);
+}
+bool AstroEditor::hasNet() { return net() != nullptr; }
+bool AstroEditor::wantsNet(const EditParams& p) { return (p.aiStars > 0.5f || p.aiNoise > 0.5f) && hasNet(); }
+
+// The network was trained on pictures where the sky sits at zero and the noise always has the same size.
+// curve() in ml/skies.py is the same function.
+void AstroEditor::askNet(const Tile& t, Verdict& v) const {
+    const std::shared_ptr<const SkyNet> brain = net();
+    const auto found = mNoise.find(t.scale);
+    if (!brain || found == mNoise.end()) return;
+    float power = 0.0f;
+    for (float l : found->second.luma) power += l * l;
+    const float middle = mStats.darkSky, sigma = std::max({std::sqrt(power) / 0.61f, 0.004f * mStats.rawSky, 1e-6f}); // 0.61: noise of one channel to that of their mean
+    const float unit = 6.0f * sigma, inv = 1.0f / unit;
     const size_t n = t.count();
-    Buffer<float> lum, low, mean;
-    for (auto* b : {&lum, &low, &mean}) b->allocate(n);
-    luminance(t.c, t.w, t.h, lum.data());
-    const int w = t.w, h = t.h;
-    forRows(h, [&](int y0, int y1) { // column minimum / sum, then the same along the row
-        std::vector<float> mn(w + 2 * rad), sm(w + 2 * rad);
-        const float norm = 1.0f / static_cast<float>((2 * rad + 1) * (2 * rad + 1));
-        for (int y = y0; y < y1; ++y) {
-            float* __restrict a = mn.data() + rad;
-            float* __restrict b = sm.data() + rad;
-            for (int k = -rad; k <= rad; ++k) {
-                const float* __restrict s = &lum[static_cast<size_t>(std::clamp(y + k, 0, h - 1)) * w];
-                if (k == -rad) for (int x = 0; x < w; ++x) { a[x] = s[x]; b[x] = s[x]; }
-                else for (int x = 0; x < w; ++x) { a[x] = std::min(a[x], s[x]); b[x] += s[x]; }
-            }
-            for (int k = 1; k <= rad; ++k) { a[-k] = a[0]; b[-k] = b[0]; a[w - 1 + k] = a[w - 1]; b[w - 1 + k] = b[w - 1]; }
-            float* __restrict lo = &low[static_cast<size_t>(y) * w];
-            float* __restrict av = &mean[static_cast<size_t>(y) * w];
-            for (int k = -rad; k <= rad; ++k) {
-                const float* sa = a + k;
-                const float* sb = b + k;
-                if (k == -rad) for (int x = 0; x < w; ++x) { lo[x] = sa[x]; av[x] = sb[x]; }
-                else for (int x = 0; x < w; ++x) { lo[x] = std::min(lo[x], sa[x]); av[x] += sb[x]; }
-            }
-            for (int x = 0; x < w; ++x) av[x] *= norm;
-        }
-    });
-    const float amount = p.starReduction * 0.7f;
-    forRows(h, [&](int y0, int y1) {
-        float* __restrict c0 = t.c[0].data();
-        float* __restrict c1 = t.c[1].data();
-        float* __restrict c2 = t.c[2].data();
-        for (size_t i = static_cast<size_t>(y0) * w; i < static_cast<size_t>(y1) * w; ++i) {
-            const float l = std::max(lum[i], 1e-5f);
-            const float a = amount * std::min(std::max((l - mean[i]) * 6.0f, 0.0f), 1.0f);
-            const float k = 1.0f - a + low[i] / l * a;
-            c0[i] *= k; c1[i] *= k; c2[i] *= k;
-        }
-    });
-}
-
-void AstroEditor::buildHazeMap(const Tile& t) {
-    const int d = 4;
-    mHazeW = std::max(1, t.w / d);
-    mHazeH = std::max(1, t.h / d);
-    // Averages over sky only, so dark hills do not put a halo on the sky above them.
-    std::vector<float> small(static_cast<size_t>(mHazeW) * mHazeH), cover(small.size()), coverBlur(small.size());
-    forRows(mHazeH, [&](int y0, int y1) {
-        for (int y = y0; y < y1; ++y) for (int x = 0; x < mHazeW; ++x) {
-            float s = 0, m = 0;
-            for (int dy = 0; dy < d; ++dy) for (int dx = 0; dx < d; ++dx) {
-                const size_t i = static_cast<size_t>(std::min(y * d + dy, t.h - 1)) * t.w + std::min(x * d + dx, t.w - 1);
-                s += (kR * t.c[0][i] + kG * t.c[1][i] + kB * t.c[2][i]) * t.sky[i];
-                m += t.sky[i];
-            }
-            small[static_cast<size_t>(y) * mHazeW + x] = s / (d * d);
-            cover[static_cast<size_t>(y) * mHazeW + x] = m / (d * d);
-        }
-    });
-    mHaze.resize(small.size());
-    const float sigma = std::max(1.0f, std::max(mHazeW, mHazeH) * 0.012f);
-    gaussianBlur(small.data(), mHaze.data(), mHazeW, mHazeH, sigma);
-    gaussianBlur(cover.data(), coverBlur.data(), mHazeW, mHazeH, sigma);
-    for (size_t i = 0; i < mHaze.size(); ++i) mHaze[i] = coverBlur[i] > 0.01f ? mHaze[i] / coverBlur[i] : 0.0f;
-}
-
-// Local contrast against the broad surroundings: brings out nebulosity and dust lanes.
-void AstroEditor::liftHaze(Tile& t, const EditParams& p) const {
-    if (p.nebulaHazeBoost <= 0.01f || mHaze.empty()) return;
-    const float boost = p.nebulaHazeBoost * 0.95f;
-    // The haze map covers a whole number of proxy cells, which may be a few pixels short of the full frame.
-    const float cell = static_cast<float>(4 * mProxy.scale);
-    forRows(t.h, [&](int y0, int y1) {
-        for (int y = y0; y < y1; ++y) {
-            const float fy = std::clamp((t.y0 + (y + 0.5f) * t.scale) / cell - 0.5f, 0.0f, static_cast<float>(mHazeH - 1));
-            const int r0 = static_cast<int>(fy), r1 = std::min(r0 + 1, mHazeH - 1);
-            const float ty = fy - r0;
-            const float* a = &mHaze[static_cast<size_t>(r0) * mHazeW];
-            const float* b = &mHaze[static_cast<size_t>(r1) * mHazeW];
-            const size_t row = static_cast<size_t>(y) * t.w;
-            float* __restrict R = &t.c[0][row];
-            float* __restrict G = &t.c[1][row];
-            float* __restrict B = &t.c[2][row];
-            const float* __restrict m = &t.sky[row];
-            for (int x = 0; x < t.w; ++x) {
-                const float fx = std::clamp((t.x0 + (x + 0.5f) * t.scale) / cell - 0.5f, 0.0f, static_cast<float>(mHazeW - 1));
-                const int c0 = static_cast<int>(fx), c1 = std::min(c0 + 1, mHazeW - 1);
-                const float tx = fx - c0;
-                const float top = a[c0] + (a[c1] - a[c0]) * tx, bot = b[c0] + (b[c1] - b[c0]) * tx, around = top + (bot - top) * ty;
-                const float l = std::max(kR * R[x] + kG * G[x] + kB * B[x], 1e-5f);
-                const float mid = std::min(l * 5.0f, 1.0f) * std::min(std::max((0.85f - l) * 2.5f, 0.0f), 1.0f);
-                const float k = std::min(std::max(l + (l - around) * boost * mid * m[x], 0.0f), 1.0f) / l;
-                R[x] = std::min(R[x] * k, 1.0f);
-                G[x] = std::min(G[x] * k, 1.0f);
-                B[x] = std::min(B[x] * k, 1.0f);
-            }
-        }
-    });
-}
-
-void AstroEditor::denoise(Tile& t, const EditParams& p) const {
-    const bool chroma = p.chromaDenoise > 0.01f, luma = p.lumaDenoise > 0.01f;
-    if (!chroma && !luma) return;
-    // Noise lives at the full-resolution pixel scale, so radii shrink with the view.
-    const float res = std::max(1.0f, std::max(mWidth, mHeight) / 4000.0f) / t.scale;
-    const float sc = (1.0f + p.chromaDenoise * 3.0f) * res, sl = (0.8f + p.lumaDenoise * 1.4f) * res;
-    const size_t n = t.count();
-    Buffer<float> Y, Cb, Cr, Ys, Cbs, Crs;
-    for (auto* b : {&Y, &Cb, &Cr}) b->allocate(n);
-    auto each = [&](auto&& fn) {
-        forRows(t.h, [&](int y0, int y1) { fn(static_cast<size_t>(y0) * t.w, static_cast<size_t>(y1) * t.w); });
-    };
-    float* __restrict R = t.c[0].data();
-    float* __restrict G = t.c[1].data();
-    float* __restrict B = t.c[2].data();
-    each([&](size_t a, size_t b) {
+    // The foreground is not its business: leave out rows without any sky, apart from a little context
+    const auto hasSky = [&](int y) { const float* m = &t.sky[static_cast<size_t>(y) * t.w]; return std::any_of(m, m + t.w, [](float k) { return k > 0.02f; }); };
+    int top = 0, bottom = t.h;
+    while (top < bottom && !hasSky(top)) ++top;
+    while (bottom > top && !hasSky(bottom - 1)) --bottom;
+    const bool anySky = bottom > top;
+    top = std::max(0, top - 32) & ~15; // in step with the network's coarsest cells
+    bottom = std::min(t.h, bottom + 32);
+    Buffer<float> in[3], stars[3], noise[3];
+    for (auto* set : {in, stars, noise}) for (int c = 0; c < 3; ++c) set[c].zeroed(n);
+    auto each = [&](auto&& fn) { forRows(t.h, [&](int y0, int y1) { for (int c = 0; c < 3; ++c) fn(c, static_cast<size_t>(y0) * t.w, static_cast<size_t>(y1) * t.w); }); };
+    each([&](int c, size_t a, size_t b) { for (size_t i = a; i < b; ++i) in[c][i] = std::asinh((t.c[c][i] - middle) * inv) * (1.0f / 6.0f); });
+    const size_t at = static_cast<size_t>(top) * t.w;
+    const float* const from[3] = {in[0].data() + at, in[1].data() + at, in[2].data() + at};
+    float* const s[3] = {stars[0].data() + at, stars[1].data() + at, stars[2].data() + at};
+    float* const g[3] = {noise[0].data() + at, noise[1].data() + at, noise[2].data() + at};
+    if (anySky) brain->run(from, t.w, bottom - top, s, g);
+    for (int c = 0; c < 3; ++c) { v.bare[c].allocate(n); v.clean[c].allocate(n); }
+    each([&](int c, size_t a, size_t b) {
         for (size_t i = a; i < b; ++i) {
-            const float r = R[i], g = G[i], bl = B[i];
-            Y[i] = 0.299f * r + 0.587f * g + 0.114f * bl;
-            Cb[i] = -0.168736f * r - 0.331264f * g + 0.5f * bl;
-            Cr[i] = 0.5f * r - 0.418688f * g - 0.081312f * bl;
+            const float y = in[c][i] - std::max(stars[c][i], 0.0f);
+            v.bare[c][i] = std::sinh(std::min(std::max(y * 6.0f, -20.0f), 20.0f)) * unit + middle;
+            v.clean[c][i] = std::sinh(std::min(std::max((y - noise[c][i]) * 6.0f, -20.0f), 20.0f)) * unit + middle;
         }
     });
-    if (chroma) {
-        Cbs.allocate(n);
-        Crs.allocate(n);
-        gaussianBlur(Cb.data(), Cbs.data(), t.w, t.h, sc);
-        gaussianBlur(Cr.data(), Crs.data(), t.w, t.h, sc);
-    }
-    if (luma) {
-        Ys.allocate(n);
-        gaussianBlur(Y.data(), Ys.data(), t.w, t.h, sl);
-    }
-    const float kc = chroma ? p.chromaDenoise : 0.0f, kl = luma ? p.lumaDenoise * 0.7f : 0.0f;
-    const float* ys = luma ? Ys.data() : Y.data();
-    const float* cbs = chroma ? Cbs.data() : Cb.data();
-    const float* crs = chroma ? Crs.data() : Cr.data();
-    each([&](size_t a, size_t b) {
-        for (size_t i = a; i < b; ++i) {
-            // Smooth low-contrast noise only: exp(-q) as a rational keeps the loop vectorised.
-            const float d = Y[i] - ys[i], q = d * d * 400.0f;
-            const float flat = 1.0f / (1.0f + q * (1.0f + q * (0.5f + q * 0.16666667f)));
-            const float yv = Y[i] - d * kl * flat;
-            const float cb = Cb[i] + (cbs[i] - Cb[i]) * kc, cr = Cr[i] + (crs[i] - Cr[i]) * kc;
-            R[i] = std::min(std::max(yv + 1.402f * cr, 0.0f), 1.0f);
-            G[i] = std::min(std::max(yv - 0.344136f * cb - 0.714136f * cr, 0.0f), 1.0f);
-            B[i] = std::min(std::max(yv + 1.772f * cb, 0.0f), 1.0f);
-        }
-    });
+    rebuildUnderStars(t, v);
 }
 
-// Contrast, saturation, sRGB encoding
-void AstroEditor::finish(Tile& t, const EditParams& p) const {
-    const SrgbLut& lut = srgbLut();
-    const float cf = 1.0f + p.contrast, sat = std::clamp(p.saturation, 0.0f, 2.5f);
-    // Pivot at a dark midtone: an astro image has almost nothing at 50 % grey.
-    const float pivot = 0.18f;
+void AstroEditor::takeOffNoise(Tile& t, const Verdict& v, const EditParams& p) const {
+    if (p.aiNoise < 0.5f || v.empty()) {
+        denoise(t, p);
+        return;
+    }
+    EditParams land = p; // the network looks after the sky, the wavelets keep the foreground
+    land.lumaDenoise = land.chromaDenoise = 0.0f;
+    denoise(t, land);
+    const float luma = std::clamp(p.lumaDenoise, 0.0f, 1.0f), chroma = std::clamp(p.chromaDenoise, 0.0f, 1.0f);
+    std::vector<uint8_t> healed(p.heal.empty() ? 0 : t.count(), 0); // these hold no original noise
+    if (!healed.empty()) markHealed(t, p, static_cast<float>(std::max(mWidth, mHeight)), 0, t.h, [&](size_t i) { healed[i] = 1; });
     forRows(t.h, [&](int y0, int y1) {
-        constexpr int kN = 64;
-        float root[3][kN];
-        for (size_t i = static_cast<size_t>(y0) * t.w, end = static_cast<size_t>(y1) * t.w; i < end; i += kN) {
-            const int n = static_cast<int>(std::min<size_t>(kN, end - i));
-            const float* __restrict R = &t.c[0][i];
-            const float* __restrict G = &t.c[1][i];
-            const float* __restrict B = &t.c[2][i];
-            for (int k = 0; k < n; ++k) {
-                const float l0 = kR * R[k] + kG * G[k] + kB * B[k];
-                const float l1 = std::min(std::max(cf >= 1.0f ? l0 * (1.0f + (cf - 1.0f) * (l0 - pivot) / (l0 + pivot)) : pivot + (l0 - pivot) * cf, 0.0f), 1.0f);
-                const float m = l1 / std::max(l0, 1e-6f);
-                root[0][k] = std::sqrt(std::min(std::max(l1 + (R[k] * m - l1) * sat, 0.0f), 1.0f));
-                root[1][k] = std::sqrt(std::min(std::max(l1 + (G[k] * m - l1) * sat, 0.0f), 1.0f));
-                root[2][k] = std::sqrt(std::min(std::max(l1 + (B[k] * m - l1) * sat, 0.0f), 1.0f));
-            }
-            for (int c = 0; c < 3; ++c) for (int k = 0; k < n; ++k) t.c[c][i + k] = lut(root[c][k]);
+        for (size_t i = static_cast<size_t>(y0) * t.w; i < static_cast<size_t>(y1) * t.w; ++i) {
+            if (!healed.empty() && healed[i]) continue;
+            float d[3];
+            for (int c = 0; c < 3; ++c) d[c] = (t.c[c][i] - v.clean[c][i]) * t.sky[i];
+            const float grey = 0.25f * (d[0] + d[2]) + 0.5f * d[1];
+            for (int c = 0; c < 3; ++c) t.c[c][i] -= grey * luma + (d[c] - grey) * chroma;
         }
     });
 }
 
 // --- Rendering ---
-void AstroEditor::prepare(const EditParams& p) {
-    updateStats(p);
-    const std::vector<float> keyA = {p.lightPollution, p.lpGridSmoothness, p.deconvStrength, p.deconvRadius, p.deconvEllipticity,
-                                     p.deconvAngleDeg, static_cast<float>(p.deconvIterations), p.autoNeutralizeBg ? 1.0f : 0.0f};
-    if (keyA != mKeyA) {
-        mStageA.copyFrom(mProxy);
-        weighSky(mStageA);
-        removeLightPollution(mStageA, p);
-        deconvolve(mStageA, p);
-        neutralise(mStageA, p);
-        mKeyA = keyA;
-        mKeyB.clear();
-    }
-    const std::vector<float> keyB = {p.exposure, p.blackPoint, p.asinhStretch, p.midtoneGamma, p.highlightProtect, p.temperature,
-                                     p.tint, p.scnrGreen, p.starReduction, p.groundLift};
-    if (keyB != mKeyB) {
-        mStageB.copyFrom(mStageA);
-        tone(mStageB, p);
-        reduceStars(mStageB, p);
-        buildHazeMap(mStageB);
-        mKeyB = keyB;
-    }
-}
-
-void AstroEditor::renderTile(Tile& t, const EditParams& p) const {
+void AstroEditor::linearStages(Tile& t, const EditParams& p) const {
     weighSky(t);
     removeLightPollution(t, p);
     deconvolve(t, p);
     neutralise(t, p);
-    tone(t, p);
-    reduceStars(t, p);
-    liftHaze(t, p);
-    denoise(t, p);
+    // With stars in the picture, their skirts look like large-scale detail and stop the sky around them from
+    // being cleaned. When the stars are lifted off, noise is dealt with afterwards.
+    if (!splits(p)) denoise(t, p);
+}
+
+void AstroEditor::prepare(const EditParams& p, int scale) {
+    const std::vector<float> lens = {p.vignetteFix, p.banding, p.hotPixels > 0.5f ? 1.0f : 0.0f};
+    if (p.banding > 0.01f) measureBanding();
+    if (lens != mKeyLens) {
+        const std::vector<float> neutral = {0.0f, 0.0f, 0.0f};
+        if (!(mKeyLens.empty() && lens == neutral)) loadTile(0, 0, mWidth, mHeight, mProxy.scale, lens[2] > 0.0f, mProxy);
+        correctLens(mProxy, p);
+        mKeyLens = lens;
+    }
+    updateStats(p, mKeyLens);
+    if (splits(p)) ensureCatalog();
+    measureNoise(scale);
+    measureNoise(mProxy.scale);
+
+    const bool split = splits(p);
+    const std::vector<float> noiseKey = {p.chromaDenoise, p.lumaDenoise, p.groundDenoise, p.aiNoise > 0.5f ? 1.0f : 0.0f};
+    std::vector<float> key = mKeyLens;
+    key.insert(key.end(), {p.lightPollution, p.lpGridSmoothness, p.deconvStrength, p.deconvRadius, p.deconvEllipticity, p.deconvAngleDeg,
+                           p.deconvIterations, p.autoNeutralizeBg, split ? 1.0f : 0.0f});
+    if (!split) key.insert(key.end(), noiseKey.begin(), noiseKey.end());
+    if (key != mKeyLinear) {
+        mLinear.copyFrom(mProxy);
+        linearStages(mLinear, p);
+        mKeyLinear = key;
+        mKeyVerdict.clear();
+        mKeyStarless.clear();
+    }
+    key = {wantsNet(p) ? 1.0f : 0.0f};
+    if (key != mKeyVerdict) {
+        if (wantsNet(p)) askNet(mLinear, mVerdict);
+        else mVerdict = Verdict{};
+        mKeyVerdict = key;
+        mKeyStarless.clear();
+    }
+    key = {split ? 1.0f : 0.0f, p.aiStars > 0.5f ? 1.0f : 0.0f};
+    for (const HealStroke& s : p.heal) key.insert(key.end(), {s.x0, s.y0, s.x1, s.y1, s.r});
+    if (key != mKeyStarless) {
+        if (split) liftStars(mLinear, p, mVerdict, mStarless);
+        mKeyStarless = key;
+        mKeyClean.clear();
+    }
+    if (noiseKey != mKeyClean) {
+        if (split) {
+            mClean.copyFrom(mStarless);
+            takeOffNoise(mClean, mVerdict, p);
+        }
+        mKeyClean = noiseKey;
+        mKeyToned.clear();
+    }
+    key = {p.exposure, p.blackPoint, p.asinhStretch, p.midtoneGamma, p.highlightProtect, p.temperature, p.tint, p.scnrGreen, p.groundLift, p.groundWarmth,
+           p.stretchType, p.ghsShape, p.ghsFocus, p.whitePoint, p.wbRed, p.wbBlue, p.starAmount, p.starThin, p.starBrightness, p.starHalo, p.starRound,
+           p.starSaturation, p.starColour, p.defringe, p.starReduction, p.groundDetail > 0.01f ? 1.0f : 0.0f};
+    if (key != mKeyToned) {
+        if (split) {
+            shapeStars(mLinear, mStarless, mClean, p, mStarToned);
+            mSkyToned.copyFrom(mClean);
+            tone(mStarToned, p);
+        } else mSkyToned.copyFrom(mLinear);
+        tone(mSkyToned, p);
+        if (split) starScreen(mStarToned, mSkyToned);
+        buildMaps(mSkyToned, p);
+        mKeyToned = key;
+    }
+}
+
+void AstroEditor::renderTile(Tile& t, const EditParams& p) const {
+    correctLens(t, p);
+    linearStages(t, p);
+    if (splits(p)) {
+        Tile sky, clean, stars;
+        Verdict verdict;
+        if (wantsNet(p)) askNet(t, verdict);
+        liftStars(t, p, verdict, sky);
+        clean.copyFrom(sky);
+        takeOffNoise(clean, verdict, p);
+        shapeStars(t, sky, clean, p, stars);
+        sky = std::move(clean);
+        tone(stars, p);
+        tone(sky, p);
+        starScreen(stars, sky);
+        shapeSky(sky, p);
+        combine(sky, stars, p);
+        t = std::move(sky);
+    } else {
+        tone(t, p);
+        shapeSky(t, p);
+    }
+    addStarLight(t, p);
     finish(t, p);
 }
 
 int AstroEditor::marginFor(const EditParams& p) const {
-    const float res = std::max(1.0f, std::max(mWidth, mHeight) / 4000.0f);
-    int m = 8;
-    if (p.deconvStrength > 0.01f) m += static_cast<int>(std::ceil(p.deconvRadius * 2.7f)) * std::min(2 * p.deconvIterations, 10); // influence fades fast
-    if (p.starReduction > 0.01f) m += 6;
-    m += static_cast<int>(std::ceil((1.0f + p.chromaDenoise * 3.0f) * res * 2.7f));
-    return (m + 7) & ~7;
+    int m = 40;
+    if (p.deconvStrength > 0.01f) m += static_cast<int>(std::ceil(p.deconvRadius * 2.7f)) * std::min(2 * static_cast<int>(p.deconvIterations), 10); // influence fades fast
+    if (wantsNet(p)) m += 96;
+    if (splits(p)) {
+        float wide = mCatalog.maxReach();
+        for (const HealStroke& s : p.heal) wide = std::max(wide, s.r * std::max(mWidth, mHeight) * 1.5f);
+        m += static_cast<int>(wide * 1.5f);
+    }
+    return m;
 }
 
 void AstroEditor::toRgba(const Tile& t, int row0, int rows, int col0, int cols, uint8_t* rgba, size_t stride) const {
@@ -849,13 +824,15 @@ void AstroEditor::toRgba(const Tile& t, int row0, int rows, int col0, int cols, 
     }, 16);
 }
 
-bool AstroEditor::renderProxy(const EditParams& p, uint8_t* rgba, size_t stride, int32_t* hist) {
+bool AstroEditor::renderProxy(const EditParams& wanted, uint8_t* rgba, size_t stride, int32_t* hist) {
     if (!isOpen()) return false;
-    prepare(p);
+    const EditParams p = wanted.clean();
+    prepare(p, mProxy.scale);
     Tile t;
-    t.copyFrom(mStageB);
-    liftHaze(t, p);
-    denoise(t, p);
+    t.copyFrom(mSkyToned);
+    shapeSky(t, p);
+    if (splits(p)) combine(t, mStarToned, p);
+    addStarLight(t, p);
     finish(t, p);
     toRgba(t, 0, t.h, 0, t.w, rgba, stride);
     if (hist) {
@@ -873,90 +850,58 @@ bool AstroEditor::renderProxy(const EditParams& p, uint8_t* rgba, size_t stride,
     return true;
 }
 
-bool AstroEditor::renderRegion(const EditParams& p, int x, int y, int w, int h, int reduce, uint8_t* rgba, size_t stride) {
-    if (!isOpen() || reduce < 1 || x < 0 || y < 0 || w < reduce || h < reduce || x + w > mWidth || y + h > mHeight) return false;
-    prepare(p);
-    const int m = ((marginFor(p) + reduce - 1) / reduce) * reduce;
-    const int left = std::min(m, x / reduce * reduce), top = std::min(m, y / reduce * reduce);
-    const int right = std::min(m, mWidth - x - w), bottom = std::min(m, mHeight - y - h);
-    Tile t;
-    loadTile(x - left, y - top, left + w + right, top + h + bottom, reduce, t);
-    renderTile(t, p);
-    toRgba(t, top / reduce, std::min(h / reduce, t.h - top / reduce), left / reduce, std::min(w / reduce, t.w - left / reduce), rgba, stride);
-    return true;
-}
-
-bool AstroEditor::forEachStrip(const EditParams& p, const Progress& progress, const StripSink& sink) {
-    if (!isOpen()) return false;
-    prepare(p);
-    const int m = marginFor(p), core = std::max(512, 2 * m);
-    Tile t;
-    for (int y = 0; y < mHeight; y += core) {
-        const int rows = std::min(core, mHeight - y), top = std::min(m, y), bottom = std::min(m, mHeight - y - rows);
-        loadTile(0, y - top, mWidth, top + rows + bottom, 1, t);
-        renderTile(t, p);
-        if (!sink(t, top, rows, y)) return false;
-        if (progress && !progress(static_cast<float>(y + rows) / mHeight)) return false;
-    }
-    return true;
-}
-
-bool AstroEditor::exportRgba(const EditParams& p, uint8_t* rgba, size_t stride, const Progress& progress) {
-    return forEachStrip(p, progress, [&](const Tile& t, int tileRow, int rows, int y) {
-        toRgba(t, tileRow, rows, 0, mWidth, rgba + static_cast<size_t>(y) * stride, stride);
+bool AstroEditor::renderRegion(const EditParams& wanted, int x, int y, int w, int h, int reduce, uint8_t* rgba, size_t stride) {
+    if (!isOpen() || reduce < 1 || x < 0 || y < 0 || w < reduce || h < reduce || w > mWidth - x || h > mHeight - y) return false;
+    return renderRows(wanted.clean(), reduce, x, y, w / reduce * reduce, h / reduce * reduce, nullptr, [&](const uint16_t* rgb, int row, int rows) {
+        const int cols = w / reduce;
+        for (int r = 0; r < rows; ++r) {
+            uint8_t* d = rgba + static_cast<size_t>(row + r) * stride;
+            const uint16_t* s = rgb + static_cast<size_t>(r) * cols * 3;
+            uint32_t n = (static_cast<uint32_t>(y + (row + r) * reduce) + 1) * 2654435761u;
+            for (int i = 0; i < cols; ++i) {
+                n = n * 1664525u + 1013904223u;
+                for (int c = 0; c < 3; ++c) d[i * 4 + c] = static_cast<uint8_t>(std::min<uint32_t>((s[i * 3 + c] * 255u + (n >> 16)) >> 16, 255u));
+                d[i * 4 + 3] = 255;
+            }
+        }
         return true;
     });
 }
 
-bool AstroEditor::exportTiff16(const EditParams& p, const std::string& path, const Progress& progress) {
-    if (!isOpen()) return false;
-    std::unique_ptr<FILE, int (*)(FILE*)> f(std::fopen(path.c_str(), "wb"), std::fclose);
-    if (!f) return false;
-
-    // Little-endian baseline TIFF, one uncompressed strip.
-    std::vector<uint8_t> head;
-    auto u16 = [&](uint32_t v) { head.push_back(v & 255); head.push_back((v >> 8) & 255); };
-    auto u32 = [&](uint32_t v) { u16(v & 0xFFFF); u16(v >> 16); };
-    const char software[] = "DarkSky Stacker";
-    const uint32_t entries = 14, extra = 8 + 2 + entries * 12 + 4;
-    const uint32_t bitsAt = extra, resAt = extra + 8, softAt = resAt + 8, pixelsAt = (softAt + sizeof software + 15) & ~15u;
-    auto entry = [&](uint32_t tag, uint32_t type, uint32_t count, uint32_t v) { u16(tag); u16(type); u32(count); u32(v); };
-    head.push_back('I'); head.push_back('I'); u16(42); u32(8);
-    u16(entries);
-    entry(256, 4, 1, mWidth);
-    entry(257, 4, 1, mHeight);
-    entry(258, 3, 3, bitsAt);
-    entry(259, 3, 1, 1);
-    entry(262, 3, 1, 2);
-    entry(273, 4, 1, pixelsAt);
-    entry(277, 3, 1, 3);
-    entry(278, 4, 1, mHeight);
-    entry(279, 4, 1, static_cast<uint32_t>(static_cast<uint64_t>(mWidth) * mHeight * 6));
-    entry(282, 5, 1, resAt);
-    entry(283, 5, 1, resAt);
-    entry(284, 3, 1, 1);
-    entry(296, 3, 1, 2);
-    entry(305, 2, sizeof software, softAt);
-    u32(0);
-    u16(16); u16(16); u16(16); u16(0);
-    u32(300); u32(1);
-    head.insert(head.end(), software, software + sizeof software);
-    head.resize(pixelsAt, 0);
-    if (std::fwrite(head.data(), 1, head.size(), f.get()) != head.size()) return false;
-
-    std::vector<uint16_t> buf;
-    const bool ok = forEachStrip(p, progress, [&](const Tile& t, int tileRow, int rows, int) {
-        buf.resize(static_cast<size_t>(rows) * mWidth * 3);
-        ParallelPool::instance().parallelFor(0, rows, [&](int a, int b) {
-            for (int y = a; y < b; ++y) {
-                const size_t i = static_cast<size_t>(tileRow + y) * t.w;
-                uint16_t* d = &buf[static_cast<size_t>(y) * mWidth * 3];
-                for (int x = 0; x < mWidth; ++x) for (int c = 0; c < 3; ++c) d[x * 3 + c] = static_cast<uint16_t>(static_cast<int>(t.c[c][i + x] * 65535.0f + 0.5f));
-            }
-        }, 16);
-        return std::fwrite(buf.data(), 2, buf.size(), f.get()) == buf.size();
-    });
-    return ok && std::fflush(f.get()) == 0;
+// --- Colour from the picture itself ---
+void AstroEditor::ensureCatalog() {
+    if (mCatalogDone || !isOpen()) return;
+    mCatalog.build(mPixels, mWidth, mHeight, mMask.empty() ? nullptr : &mMask);
+    mCatalogDone = true;
+}
+int AstroEditor::starCount() {
+    ensureCatalog();
+    return static_cast<int>(mCatalog.stars().size());
+}
+bool AstroEditor::balanceFromStars(float& red, float& blue) {
+    ensureCatalog();
+    if (mCatalog.stars().size() < 50) return false;
+    mCatalog.neutralGains(red, blue);
+    return true;
+}
+bool AstroEditor::balanceFromPoint(const EditParams& wanted, float x, float y, float radius, float& red, float& blue) {
+    if (!isOpen() || !ordinary(x) || !ordinary(y) || !ordinary(radius)) return false;
+    const EditParams p = wanted.clean();
+    prepare(p, mProxy.scale);
+    const Tile& t = splits(p) ? mClean : mLinear;
+    const float cx = x / t.scale, cy = y / t.scale, r = std::max(2.0f, radius / t.scale);
+    std::vector<float> v[3];
+    for (int j = std::max(0, static_cast<int>(cy - r)); j <= std::min(t.h - 1, static_cast<int>(cy + r)); ++j) {
+        for (int i = std::max(0, static_cast<int>(cx - r)); i <= std::min(t.w - 1, static_cast<int>(cx + r)); ++i) {
+            for (int c = 0; c < 3; ++c) v[c].push_back(t.c[c][static_cast<size_t>(j) * t.w + i]);
+        }
+    }
+    if (v[0].size() < 9) return false;
+    const float mr = percentile(v[0], 0.5f), mg = percentile(v[1], 0.5f), mb = percentile(v[2], 0.5f);
+    if (mr < 1e-5f || mg < 1e-5f || mb < 1e-5f) return false;
+    red = std::clamp(mg * (1.0f - p.tint * 0.25f) / (mr * (1.0f + p.temperature * 0.35f)), 0.4f, 2.5f);
+    blue = std::clamp(mg * (1.0f - p.tint * 0.25f) / (mb * (1.0f - p.temperature * 0.35f)), 0.4f, 2.5f);
+    return true;
 }
 
 } // namespace darksky

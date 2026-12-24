@@ -1,0 +1,5 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The only folder other apps can ever be given a file from, one file at a time -->
+<paths>
+    <cache-path name="exports" path="exports/" />
+</paths>

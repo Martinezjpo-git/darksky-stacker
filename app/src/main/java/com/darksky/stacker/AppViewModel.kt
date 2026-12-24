@@ -16,6 +16,7 @@ import com.darksky.stacker.model.FrameItem
 import com.darksky.stacker.model.StackProject
 import com.darksky.stacker.nativeengine.NativeStackerEngine
 import com.darksky.stacker.service.StackingForegroundService
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -49,6 +50,9 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     var pickingFiles by mutableStateOf(false)
         private set
     var message by mutableStateOf<String?>(null)
+
+    /** For jobs that should finish even when their screen is left. */
+    val work: CoroutineScope get() = viewModelScope
 
     init {
         viewModelScope.launch {
@@ -146,6 +150,13 @@ class AppViewModel(app: Application) : AndroidViewModel(app) {
     }
 
     fun clearDarks() { draft = draft?.copy(darkFrames = emptyList()) }
+
+    fun addFlats(uris: List<Uri>) = pick {
+        val flats = choosePhotos(uris.map { describe(it) }).map { it.copy(isDark = true) }
+        withContext(Dispatchers.Main) { draft = draft?.copy(flatFrames = flats) }
+    }
+
+    fun clearFlats() { draft = draft?.copy(flatFrames = emptyList()) }
 
     private suspend fun useLights(found: List<FrameItem>) {
         val lights = choosePhotos(found)

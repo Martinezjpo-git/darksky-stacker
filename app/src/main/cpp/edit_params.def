@@ -1,0 +1,123 @@
+// Every editor setting, in the order Kotlin sends them. X(name, default, least, most)
+// The Kotlin enum EditKey must list the same names in the same order; a unit test compares the two.
+// Values outside least..most are pulled back in before use, whatever file they came from.
+// The first 23 keep the order used by project files from 1.1 and 1.2.
+X(exposure, 0.0f, -6.0f, 6.0f)            // EV
+X(blackPoint, 0.0f, 0.0f, 0.4f)
+X(asinhStretch, 12.0f, 0.0f, 200.0f)
+X(midtoneGamma, 1.0f, 0.25f, 3.0f)
+X(highlightProtect, 0.35f, 0.0f, 1.0f)
+X(contrast, 0.0f, -0.8f, 1.0f)
+X(lightPollution, 0.65f, 0.0f, 1.0f)
+X(lpGridSmoothness, 0.5f, 0.0f, 1.0f)
+X(nebulaHazeBoost, 0.40f, 0.0f, 1.0f)
+X(deconvStrength, 0.35f, 0.0f, 1.0f)
+X(deconvRadius, 1.6f, 0.3f, 8.0f)        // px of the full-size stack
+X(deconvEllipticity, 0.0f, 0.0f, 0.85f)
+X(deconvAngleDeg, 0.0f, -360.0f, 360.0f)
+X(deconvIterations, 6.0f, 0.0f, 12.0f)
+X(starReduction, 0.15f, 0.0f, 1.0f)
+X(autoNeutralizeBg, 1.0f, 0.0f, 1.0f)
+X(temperature, 0.0f, -1.0f, 1.0f)
+X(tint, 0.0f, -1.0f, 1.0f)
+X(saturation, 1.15f, 0.0f, 3.0f)
+X(scnrGreen, 0.35f, 0.0f, 1.0f)
+X(chromaDenoise, 0.35f, 0.0f, 1.0f)
+X(lumaDenoise, 0.15f, 0.0f, 1.0f)
+X(groundLift, 0.0f, -4.0f, 6.0f)          // EV
+// Stars
+X(starAmount, 1.0f, 0.0f, 1.0f)          // 0 = no stars at all
+X(starThin, 0.0f, 0.0f, 1.0f)            // hides the faintest: N^(1 - starThin) stars stay
+X(starBrightness, 0.0f, -4.0f, 4.0f)      // EV
+X(starHalo, 0.0f, 0.0f, 1.0f)
+X(starRound, 0.0f, 0.0f, 1.0f)
+X(starSaturation, 1.0f, 0.0f, 4.0f)
+X(starColour, 0.0f, 0.0f, 1.0f)          // puts colour back into burnt-out centres
+X(defringe, 0.0f, 0.0f, 1.0f)
+X(starGlow, 0.0f, 0.0f, 1.0f)
+X(starSpikes, 0.0f, 0.0f, 1.0f)
+X(spikeLength, 0.4f, 0.0f, 1.0f)
+X(spikeAngle, 0.0f, -360.0f, 360.0f)          // degrees
+// Light
+X(stretchType, 0.0f, 0.0f, 1.0f)         // 0 = arcsinh, 1 = generalised hyperbolic
+X(ghsShape, 1.0f, -4.0f, 12.0f)
+X(ghsFocus, 0.5f, 0.0f, 8.0f)            // in units of the sky level
+X(whitePoint, 1.0f, 0.05f, 1.0f)
+X(shadows, 0.0f, -1.0f, 1.0f)
+X(highlights, 0.0f, -1.0f, 1.0f)
+// Sky and detail
+X(vignetteFix, 0.0f, -1.0f, 1.0f)
+X(banding, 0.0f, 0.0f, 1.0f)
+X(hotPixels, 0.0f, 0.0f, 1.0f)
+X(structure, 0.0f, -1.0f, 1.0f)
+X(darkLanes, 0.0f, 0.0f, 1.0f)
+X(coreRecover, 0.0f, 0.0f, 1.0f)
+X(redNebula, 0.0f, 0.0f, 1.0f)
+X(fineDetail, 0.0f, -1.0f, 1.0f)
+// Colour
+X(wbRed, 1.0f, 0.1f, 10.0f)
+X(wbBlue, 1.0f, 0.1f, 10.0f)
+X(vibrance, 0.0f, -1.0f, 1.0f)
+X(shadowHue, 220.0f, -720.0f, 720.0f)
+X(shadowTint, 0.0f, 0.0f, 1.0f)
+X(lightHue, 40.0f, -720.0f, 720.0f)
+X(lightTint, 0.0f, 0.0f, 1.0f)
+X(hueRed, 0.0f, -1.0f, 1.0f)
+X(hueYellow, 0.0f, -1.0f, 1.0f)
+X(hueGreen, 0.0f, -1.0f, 1.0f)
+X(hueCyan, 0.0f, -1.0f, 1.0f)
+X(hueBlue, 0.0f, -1.0f, 1.0f)
+X(hueMagenta, 0.0f, -1.0f, 1.0f)
+X(satRed, 0.0f, -1.0f, 1.0f)
+X(satYellow, 0.0f, -1.0f, 1.0f)
+X(satGreen, 0.0f, -1.0f, 1.0f)
+X(satCyan, 0.0f, -1.0f, 1.0f)
+X(satBlue, 0.0f, -1.0f, 1.0f)
+X(satMagenta, 0.0f, -1.0f, 1.0f)
+X(lumRed, 0.0f, -1.0f, 1.0f)
+X(lumYellow, 0.0f, -1.0f, 1.0f)
+X(lumGreen, 0.0f, -1.0f, 1.0f)
+X(lumCyan, 0.0f, -1.0f, 1.0f)
+X(lumBlue, 0.0f, -1.0f, 1.0f)
+X(lumMagenta, 0.0f, -1.0f, 1.0f)
+// Curves: how far each of five points sits from the straight line
+X(curve0, 0.0f, -1.0f, 1.0f)
+X(curve1, 0.0f, -1.0f, 1.0f)
+X(curve2, 0.0f, -1.0f, 1.0f)
+X(curve3, 0.0f, -1.0f, 1.0f)
+X(curve4, 0.0f, -1.0f, 1.0f)
+X(redCurve0, 0.0f, -1.0f, 1.0f)
+X(redCurve1, 0.0f, -1.0f, 1.0f)
+X(redCurve2, 0.0f, -1.0f, 1.0f)
+X(redCurve3, 0.0f, -1.0f, 1.0f)
+X(redCurve4, 0.0f, -1.0f, 1.0f)
+X(greenCurve0, 0.0f, -1.0f, 1.0f)
+X(greenCurve1, 0.0f, -1.0f, 1.0f)
+X(greenCurve2, 0.0f, -1.0f, 1.0f)
+X(greenCurve3, 0.0f, -1.0f, 1.0f)
+X(greenCurve4, 0.0f, -1.0f, 1.0f)
+X(blueCurve0, 0.0f, -1.0f, 1.0f)
+X(blueCurve1, 0.0f, -1.0f, 1.0f)
+X(blueCurve2, 0.0f, -1.0f, 1.0f)
+X(blueCurve3, 0.0f, -1.0f, 1.0f)
+X(blueCurve4, 0.0f, -1.0f, 1.0f)
+// Foreground
+X(groundWarmth, 0.0f, -1.0f, 1.0f)
+X(groundSaturation, 1.0f, 0.0f, 3.0f)
+X(groundContrast, 0.0f, -1.0f, 1.0f)
+X(groundDetail, 0.0f, 0.0f, 1.0f)
+X(groundDenoise, 0.0f, 0.0f, 1.0f)
+// Finish and frame
+X(vignette, 0.0f, -1.0f, 1.0f)            // negative darkens the corners
+X(rotate90, 0.0f, 0.0f, 3.0f)            // quarter turns clockwise, 0..3
+X(flipH, 0.0f, 0.0f, 1.0f)
+X(flipV, 0.0f, 0.0f, 1.0f)
+X(straighten, 0.0f, -45.0f, 45.0f)          // degrees
+X(cropLeft, 0.0f, 0.0f, 1.0f)
+X(cropTop, 0.0f, 0.0f, 1.0f)
+X(cropRight, 1.0f, 0.0f, 1.0f)
+X(cropBottom, 1.0f, 0.0f, 1.0f)
+X(layer, 0.0f, 0.0f, 2.0f)               // 0 = picture, 1 = without stars, 2 = stars only
+// Use the neural network for these two steps. Off unless asked for.
+X(aiStars, 0.0f, 0.0f, 1.0f)
+X(aiNoise, 0.0f, 0.0f, 1.0f)

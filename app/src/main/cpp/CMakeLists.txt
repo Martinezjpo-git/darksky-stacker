@@ -23,6 +23,8 @@ set(LIBRAW_SOURCES
     ${LIBRAW_DIR}/src/decoders/fp_dng.cpp
     ${LIBRAW_DIR}/src/decoders/fuji_compressed.cpp
     ${LIBRAW_DIR}/src/decoders/generic.cpp
+    ${LIBRAW_DIR}/src/decoders/nikonhe.cpp
+    ${LIBRAW_DIR}/src/decoders/sony_arw6.cpp
     ${LIBRAW_DIR}/src/decoders/kodak_decoders.cpp
     ${LIBRAW_DIR}/src/decoders/load_mfbacks.cpp
     ${LIBRAW_DIR}/src/decoders/smal.cpp
@@ -97,9 +99,15 @@ target_compile_options(libraw_static PRIVATE -O3 -pthread -w)
 # --- DarkSky native engine ---
 add_library(darksky_engine SHARED
     astro_editor.cpp
+    editor_detail.cpp
+    editor_export.cpp
+    editor_finish.cpp
+    editor_stars.cpp
+    star_catalog.cpp
     block_pool.cpp
     jni_bridge.cpp
     raw_decoder.cpp
+    sky_net.cpp
     stack_accumulator.cpp
     star_align.cpp
 )

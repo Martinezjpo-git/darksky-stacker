@@ -17,10 +17,11 @@ public:
     bool setSkyMask(const MaskMap& grid, float featherPx);
     const MaskMap& maskGrid() const { return mMaskGrid; }
 
-    // Master dark: accumulate in RAM, average, then subtract from every light as it is decoded.
-    bool accumulateDark(const Frame& dark);
+    // Calibration: add all darks and finalise, then the same with flats. Every light is corrected as it is decoded.
+    bool accumulateCalibration(const Frame& frame);
     bool finalizeMasterDark();
-    void applyDark(Frame& frame) const; // thread-safe
+    bool finalizeMasterFlat(); // false when the flats are too dark or burnt out to use
+    void calibrate(Frame& frame) const; // thread-safe
 
     // Sky level of the reference frame, used as the zero point of the sums and to even out
     // brightness drift between frames.
@@ -79,9 +80,11 @@ private:
     Buffer<uint8_t> mMask;    // feathered, one byte per pixel
     std::vector<uint8_t> mMaskTiles; // per 16x16 tile: 0 = all ground, 1 = mixed, 2 = all sky
     int mTilesX = 0;
-    Buffer<float> mDarkSum;
-    int mDarkFrames = 0;
+    static constexpr float kFlatUnit = 8000.0f; // stored gain of 1
+    Buffer<float> mCalSum;
+    int mCalFrames = 0;
     Buffer<uint16_t> mMasterDark;
+    Buffer<uint16_t> mFlatGain;
     std::vector<float> mKappaSq; // squared rejection threshold by sample count
     float mKappaFor = -1.0f;
 };

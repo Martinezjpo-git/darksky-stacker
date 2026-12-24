@@ -165,38 +165,47 @@ enum class AlignmentModel : int {
     AFFINE = 1
 };
 
+// Finite and of a size a setting or a pixel can have. The engine is built with -ffast-math, under which the
+// compiler may assume isfinite() is always true, so this looks at the bits.
+inline bool ordinary(float v) {
+    uint32_t bits;
+    std::memcpy(&bits, &v, 4);
+    return (bits & 0x7FFFFFFFu) < 0x4B000000u; // below 8.4 million; infinity and NaN lie above
+}
+
+// A stroke that is replaced by its surroundings: a line from (x0, y0) to (x1, y1), r wide each side.
+// In fractions of the picture's long edge.
+struct HealStroke {
+    float x0, y0, x1, y1, r;
+};
+
 // All radii are in pixels of the full-resolution stack, so preview, 1:1 view and export agree.
 struct EditParams {
-    // Stretch & Tone
-    float exposure = 0.0f;           // -3.0 .. +4.0 EV
-    float blackPoint = 0.0f;         // 0.0 .. 0.30
-    float asinhStretch = 12.0f;      // 0.0 .. 100.0 (Nebula/Galaxy haze stretch)
-    float midtoneGamma = 1.0f;       // 0.35 .. 2.5
-    float highlightProtect = 0.35f;  // 0.0 .. 1.0
-    float contrast = 0.0f;           // -0.5 .. +0.8
+#define X(name, value, least, most) float name = value;
+#include "edit_params.def"
+#undef X
+    std::vector<HealStroke> heal;
 
-    // Nebula & Star Detail
-    float lightPollution = 0.65f;    // 0.0 .. 1.0
-    float lpGridSmoothness = 0.5f;   // 0.0 .. 1.0
-    float nebulaHazeBoost = 0.40f;   // 0.0 .. 1.0 (local midtone contrast)
-    float deconvStrength = 0.35f;    // 0.0 .. 1.0 (star sharpening / trail tightening)
-    float deconvRadius = 1.6f;       // 0.6 .. 6.0 px
-    float deconvEllipticity = 0.0f;  // 0.0 .. 0.85 (0 = circular PSF, >0 = trail correction)
-    float deconvAngleDeg = 0.0f;     // 0 .. 180 deg
-    int deconvIterations = 6;        // 0 .. 12
-    float starReduction = 0.15f;     // 0.0 .. 1.0
+    // Every setting within its range; what is not a number at all becomes the default.
+    EditParams clean() const {
+        EditParams p;
+#define X(name, value, least, most) if (ordinary(name)) p.name = name < least ? least : name > most ? most : name;
+#include "edit_params.def"
+#undef X
+        for (const HealStroke& s : heal) {
+            bool ok = ordinary(s.r) && s.r > 0.0f && s.r <= 0.02f && p.heal.size() < 2000;
+            for (float v : {s.x0, s.y0, s.x1, s.y1}) ok = ok && ordinary(v) && v >= -0.5f && v <= 1.5f;
+            if (ok) p.heal.push_back(s);
+        }
+        return p;
+    }
+};
 
-    // Color & Astro Noise
-    bool autoNeutralizeBg = true;
-    float temperature = 0.0f;        // -1.0 .. +1.0
-    float tint = 0.0f;               // -1.0 .. +1.0
-    float saturation = 1.15f;        // 0.0 .. 2.5
-    float scnrGreen = 0.35f;         // 0.0 .. 1.0 (removes astro green cast)
-    float chromaDenoise = 0.35f;     // 0.0 .. 1.0
-    float lumaDenoise = 0.15f;       // 0.0 .. 1.0
-
-    // Landscape
-    float groundLift = 0.0f;         // -2.0 .. +4.0 EV, applied below the horizon only
+enum EditIndex : int {
+#define X(name, value, least, most) kEdit_##name,
+#include "edit_params.def"
+#undef X
+    kEditCount
 };
 
 } // namespace darksky

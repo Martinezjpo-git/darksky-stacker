@@ -64,6 +64,8 @@ private fun DarkSkyApp(vm: AppViewModel) {
                 onPickFiles = vm::addFiles,
                 onPickDarks = vm::addDarks,
                 onClearDarks = vm::clearDarks,
+                onPickFlats = vm::addFlats,
+                onClearFlats = vm::clearFlats,
                 onPaintMask = { vm.route = AppRoute.SkyMaskPainter },
                 onStart = {
                     // Asked here, when there is about to be progress to show
@@ -85,7 +87,15 @@ private fun DarkSkyApp(vm: AppViewModel) {
             )
         }
         is AppRoute.Editor -> vm.project(route.projectId)?.let { project ->
-            EditorScreen(project = project, repo = vm.repo, onProjectChanged = { edit -> vm.change(project.id, edit) }, onBack = vm::back)
+            EditorScreen(
+                project = project,
+                repo = vm.repo,
+                snackbar = snackbar,
+                work = vm.work,
+                say = { vm.message = it },
+                onProjectChanged = { edit -> vm.change(project.id, edit) },
+                onBack = vm::back
+            )
         }
         is AppRoute.Frames -> vm.project(route.projectId)?.let { project ->
             FramesScreen(

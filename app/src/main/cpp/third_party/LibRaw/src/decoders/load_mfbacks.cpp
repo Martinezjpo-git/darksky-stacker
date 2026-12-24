@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
  LibRaw uses code from dcraw.c -- Dave Coffin's raw photo decoder,
  dcraw.c is copyright 1997-2018 by Dave Coffin, dcoffin a cybercom o net.
@@ -220,8 +220,13 @@ int LibRaw::phase_one_correct()
   fseek(ifp, 6, SEEK_CUR);
   fseek(ifp, meta_offset + get4(), SEEK_SET);
   entries = get4();
+  if (entries > 2048) // typically 12 or so, 2048 is a large reserve
+	  return LIBRAW_SUCCESS; // silently ignore it, just skip correction
   get4();
   INT64 fsize = ifp->size();
+  INT64 foff = ifp->tell();
+  if ((fsize - foff) / 12LL < INT64(entries)) // not enough file space for all TIFF-style entries reported
+	  return LIBRAW_SUCCESS; // silently ignore it, just skip correction
 
   try
   {
@@ -734,7 +739,7 @@ void LibRaw::hasselblad_load_raw()
   {
     back[4] = (int *)calloc(raw_width, 3 * sizeof **back);
     FORC3 back[c] = back[4] + c * raw_width;
-    cblack[6] >>= sh = tiff_samples > 1;
+    sh = 0;
     shot = LIM(shot_select, 1, tiff_samples) - 1;
     for (row = 0; row < raw_height; row++)
     {
@@ -759,7 +764,7 @@ void LibRaw::hasselblad_load_raw()
           pred = 0x8000 + load_flags;
           if (col)
             pred = back[2][s - 2];
-          if (col && row > 1)
+          if (col && row > 1 && tiff_samples == 1)
             switch (jh.psv)
             {
             case 11:
@@ -771,12 +776,12 @@ void LibRaw::hasselblad_load_raw()
           {
             pred += diff[(s & 1) * tiff_samples + c];
             upix = pred >> sh & 0xffff;
-            if (raw_image && c == shot)
+            if (raw_image && raw_image != (ushort *)image && c == shot)
               RAW(row, s) = upix;
             if (image)
             {
               urow = row - top_margin + (c & 1);
-              ucol = col - left_margin - ((c >> 1) & 1);
+              ucol = s - left_margin - ((c >> 1) & 1);
               ip = &image[urow * width + ucol][f];
               if (urow < height && ucol < width)
                 *ip = c < 4 ? upix : (*ip + upix) >> 1;

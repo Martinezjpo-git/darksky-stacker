@@ -10,6 +10,7 @@
 #include "star_align.h"
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <memory>
 #include <mutex>
@@ -77,33 +78,42 @@ R guarded(JNIEnv* env, R fallback, Fn&& fn) {
     return fallback;
 }
 
-constexpr int kEditParams = 23;
-
+// The array holds every setting in the order of edit_params.def, then five numbers per healing stroke.
 EditParams unpackParams(JNIEnv* env, jfloatArray arr) {
     EditParams p;
     const jsize n = arr ? env->GetArrayLength(arr) : 0;
-    if (n < 22) return p;
-    float a[kEditParams] = {};
-    env->GetFloatArrayRegion(arr, 0, std::min<jsize>(n, kEditParams), a);
-    p.exposure = a[0]; p.blackPoint = a[1]; p.asinhStretch = a[2]; p.midtoneGamma = a[3]; p.highlightProtect = a[4]; p.contrast = a[5];
-    p.lightPollution = a[6]; p.lpGridSmoothness = a[7]; p.nebulaHazeBoost = a[8];
-    p.deconvStrength = a[9]; p.deconvRadius = a[10]; p.deconvEllipticity = a[11]; p.deconvAngleDeg = a[12]; p.deconvIterations = static_cast<int>(a[13]);
-    p.starReduction = a[14]; p.autoNeutralizeBg = a[15] > 0.5f; p.temperature = a[16]; p.tint = a[17]; p.saturation = a[18];
-    p.scnrGreen = a[19]; p.chromaDenoise = a[20]; p.lumaDenoise = a[21]; p.groundLift = a[22];
-    return p;
+    if (n < kEditCount) return p;
+    std::vector<float> a(n);
+    env->GetFloatArrayRegion(arr, 0, n, a.data());
+#define X(name, value, least, most) p.name = a[kEdit_##name];
+#include "edit_params.def"
+#undef X
+    for (jsize i = kEditCount; i + 5 <= n; i += 5) p.heal.push_back({a[i], a[i + 1], a[i + 2], a[i + 3], a[i + 4]});
+    return p.clean();
+}
+
+jfloatArray packFloats(JNIEnv* env, const float* v, jsize n) {
+    jfloatArray out = env->NewFloatArray(n);
+    if (out) env->SetFloatArrayRegion(out, 0, n, v);
+    return out;
 }
 
 jfloatArray packParams(JNIEnv* env, const EditParams& p) {
-    const jfloat a[kEditParams] = {
-        p.exposure, p.blackPoint, p.asinhStretch, p.midtoneGamma, p.highlightProtect, p.contrast,
-        p.lightPollution, p.lpGridSmoothness, p.nebulaHazeBoost,
-        p.deconvStrength, p.deconvRadius, p.deconvEllipticity, p.deconvAngleDeg, static_cast<float>(p.deconvIterations),
-        p.starReduction, p.autoNeutralizeBg ? 1.0f : 0.0f, p.temperature, p.tint, p.saturation,
-        p.scnrGreen, p.chromaDenoise, p.lumaDenoise, p.groundLift};
-    jfloatArray out = env->NewFloatArray(kEditParams);
-    if (out) env->SetFloatArrayRegion(out, 0, kEditParams, a);
-    return out;
+    const jfloat a[kEditCount] = {
+#define X(name, value, least, most) p.name,
+#include "edit_params.def"
+#undef X
+    };
+    return packFloats(env, a, kEditCount);
 }
+
+// How far the running export is, and whether someone asked for it to stop. Read from other threads.
+std::atomic<float> gExportProgress{0.0f};
+std::atomic<bool> gExportCancel{false};
+const AstroEditor::Progress kExportProgress = [](float f) {
+    gExportProgress = f;
+    return !gExportCancel;
+};
 
 QualityThresholds unpackThresholds(JNIEnv* env, jfloatArray arr) {
     QualityThresholds t;
@@ -196,7 +206,7 @@ JNIEXPORT jlong JNICALL JNI_FN(decodeFrameNative)(JNIEnv* env, jobject, jint fd,
             return 0;
         }
         if (!isDark) {
-            if (session) session->accum.applyDark(d->frame);
+            if (session) session->accum.calibrate(d->frame);
             const MaskMap* mask = session ? &session->accum.maskGrid() : nullptr;
             detectStarsAndQuality(d->frame, mask, unpackThresholds(env, thresholds), d->stars, d->quality);
         }
@@ -297,7 +307,7 @@ JNIEXPORT void JNICALL JNI_FN(setReferenceNative)(JNIEnv* env, jobject, jlong ha
         std::lock_guard<std::mutex> lock(gStackMutex);
         if (!gStack) return 0;
         DecodedFrame* d = asFrame(handle);
-        gStack->accum.applyDark(d->frame);
+        gStack->accum.calibrate(d->frame);
         detectStarsAndQuality(d->frame, &gStack->accum.maskGrid(), unpackThresholds(env, thresholds), d->stars, d->quality);
         gStack->refStars = d->stars;
         gStack->refStarCount = d->quality.starCount;
@@ -306,10 +316,10 @@ JNIEXPORT void JNICALL JNI_FN(setReferenceNative)(JNIEnv* env, jobject, jlong ha
     });
 }
 
-JNIEXPORT jboolean JNICALL JNI_FN(addDarkNative)(JNIEnv* env, jobject, jlong handle) {
+JNIEXPORT jboolean JNICALL JNI_FN(addCalibrationNative)(JNIEnv* env, jobject, jlong handle) {
     return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
         std::lock_guard<std::mutex> lock(gStackMutex);
-        return gStack && gStack->accum.accumulateDark(asFrame(handle)->frame) ? JNI_TRUE : JNI_FALSE;
+        return gStack && gStack->accum.accumulateCalibration(asFrame(handle)->frame) ? JNI_TRUE : JNI_FALSE;
     });
 }
 
@@ -317,6 +327,13 @@ JNIEXPORT jboolean JNICALL JNI_FN(finalizeMasterDarkNative)(JNIEnv* env, jobject
     return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
         std::lock_guard<std::mutex> lock(gStackMutex);
         return gStack && gStack->accum.finalizeMasterDark() ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(finalizeMasterFlatNative)(JNIEnv* env, jobject) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.finalizeMasterFlat() ? JNI_TRUE : JNI_FALSE;
     });
 }
 
@@ -444,6 +461,16 @@ JNIEXPORT jlong JNICALL JNI_FN(loadFrameCacheNative)(JNIEnv* env, jobject, jstri
 // --- Editor ---
 
 // Returns [proxyW, proxyH, fullW, fullH], or null when there is no finished stack in workDir.
+// The network's weights. Refused when they are not exactly what the engine expects.
+JNIEXPORT jboolean JNICALL JNI_FN(loadSkyNetNative)(JNIEnv* env, jobject, jbyteArray weights) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::vector<uint8_t> bytes(static_cast<size_t>(env->GetArrayLength(weights)));
+        env->GetByteArrayRegion(weights, 0, static_cast<jsize>(bytes.size()), reinterpret_cast<jbyte*>(bytes.data()));
+        AstroEditor::setNet(SkyNet::parse(bytes.data(), bytes.size()));
+        return AstroEditor::hasNet() ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
 JNIEXPORT jintArray JNICALL JNI_FN(openEditorNative)(JNIEnv* env, jobject, jstring workDir, jint previewLongEdge) {
     return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
         std::lock_guard<std::mutex> lock(gEditorMutex);
@@ -483,28 +510,71 @@ JNIEXPORT jboolean JNICALL JNI_FN(renderRegionNative)(JNIEnv* env, jobject, jflo
     return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
         std::lock_guard<std::mutex> lock(gEditorMutex);
         LockedBitmap bmp(env, bitmap);
-        if (!bmp.pixels || reduce < 1 || static_cast<int>(bmp.info.width) < w / reduce || static_cast<int>(bmp.info.height) < h / reduce) return JNI_FALSE;
+        if (!bmp.pixels || reduce < 1 || w < 1 || h < 1 || static_cast<int>(bmp.info.width) < w / reduce || static_cast<int>(bmp.info.height) < h / reduce) return JNI_FALSE;
         return gEditor.renderRegion(unpackParams(env, params), x, y, w, h, reduce, bmp.pixels, bmp.info.stride) ? JNI_TRUE : JNI_FALSE;
     });
 }
 
-JNIEXPORT jboolean JNICALL JNI_FN(exportTiffNative)(JNIEnv* env, jobject, jfloatArray params, jstring path) {
+JNIEXPORT jint JNICALL JNI_FN(starCountNative)(JNIEnv* env, jobject) {
+    return guarded<jint>(env, 0, [&]() -> jint {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        return gEditor.isOpen() ? gEditor.starCount() : 0;
+    });
+}
+
+// Red and blue gains, measured from the stars (radius <= 0) or from the sky around a point.
+JNIEXPORT jfloatArray JNICALL JNI_FN(balanceNative)(JNIEnv* env, jobject, jfloatArray params, jfloat x, jfloat y, jfloat radius) {
+    return guarded<jfloatArray>(env, nullptr, [&]() -> jfloatArray {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        float gain[2] = {1.0f, 1.0f};
+        const bool ok = radius > 0.0f ? gEditor.balanceFromPoint(unpackParams(env, params), x, y, radius, gain[0], gain[1]) : gEditor.balanceFromStars(gain[0], gain[1]);
+        return ok ? packFloats(env, gain, 2) : nullptr;
+    });
+}
+
+// [width, height, m0..m5]: size of the cropped and turned picture and the map from its pixels to the stack's.
+JNIEXPORT jdoubleArray JNICALL JNI_FN(geometryNative)(JNIEnv* env, jobject, jfloatArray params, jint width, jint height) {
+    return guarded<jdoubleArray>(env, nullptr, [&]() -> jdoubleArray {
+        const Geometry g = Geometry::of(unpackParams(env, params), std::max(1, width), std::max(1, height));
+        const jdouble v[8] = {static_cast<double>(g.outW), static_cast<double>(g.outH), g.m[0], g.m[1], g.m[2], g.m[3], g.m[4], g.m[5]};
+        jdoubleArray out = env->NewDoubleArray(8);
+        if (out) env->SetDoubleArrayRegion(out, 0, 8, v);
+        return out;
+    });
+}
+
+JNIEXPORT jfloat JNICALL JNI_FN(exportProgressNative)(JNIEnv*, jobject) { return gExportProgress; }
+JNIEXPORT void JNICALL JNI_FN(cancelExportNative)(JNIEnv*, jobject) { gExportCancel = true; }
+
+JNIEXPORT jboolean JNICALL JNI_FN(exportTiffNative)(JNIEnv* env, jobject, jfloatArray params, jint longEdge, jstring path, jstring tmpDir) {
     return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
         std::lock_guard<std::mutex> lock(gEditorMutex);
-        const bool ok = gEditor.exportTiff16(unpackParams(env, params), toStd(env, path), nullptr);
+        gExportCancel = false;
+        gExportProgress = 0.0f;
+        const bool ok = gEditor.exportTiff16(unpackParams(env, params), longEdge, toStd(env, path), toStd(env, tmpDir), kExportProgress);
         BlockPool::trim();
         return ok ? JNI_TRUE : JNI_FALSE;
     });
 }
 
-JNIEXPORT jboolean JNICALL JNI_FN(exportBitmapNative)(JNIEnv* env, jobject, jfloatArray params, jobject bitmap) {
+// The bitmap must have the size geometryNative and longEdge give.
+JNIEXPORT jboolean JNICALL JNI_FN(exportBitmapNative)(JNIEnv* env, jobject, jfloatArray params, jint longEdge, jobject bitmap, jstring tmpDir) {
     return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
         std::lock_guard<std::mutex> lock(gEditorMutex);
         LockedBitmap bmp(env, bitmap);
-        if (!bmp.pixels || static_cast<int>(bmp.info.width) != gEditor.fullWidth() || static_cast<int>(bmp.info.height) != gEditor.fullHeight()) return JNI_FALSE;
-        const bool ok = gEditor.exportRgba(unpackParams(env, params), bmp.pixels, bmp.info.stride, nullptr);
+        if (!bmp.pixels) return JNI_FALSE;
+        gExportCancel = false;
+        gExportProgress = 0.0f;
+        const bool ok = gEditor.exportRgba(unpackParams(env, params), longEdge, bmp.pixels, static_cast<int>(bmp.info.width), static_cast<int>(bmp.info.height), bmp.info.stride, toStd(env, tmpDir), kExportProgress);
         BlockPool::trim();
         return ok ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(exportFitsNative)(JNIEnv* env, jobject, jstring path) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        return gEditor.exportFits(toStd(env, path)) ? JNI_TRUE : JNI_FALSE;
     });
 }
 

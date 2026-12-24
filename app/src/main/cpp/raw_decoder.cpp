@@ -241,6 +241,8 @@ bool decodeWithLibRaw(RawFile& raw, const DecodeOptions& opt, Frame& out, WhiteB
         p.use_camera_wb = 0;
         for (int i = 0; i < 4; ++i) p.user_mul[i] = opt.lockWb.mul[i];
     }
+    // Leave p.threshold and p.aber at their defaults: with either on, X-Trans files can write out of bounds
+    // (CVE-2026-135176, not fixed in the bundled LibRaw).
     p.half_size = opt.halfSize ? 1 : 0;
     p.user_qual = opt.halfSize ? 0 : 2;
     p.highlight = 0;
@@ -317,7 +319,12 @@ bool decodeRawBuffer(const uint8_t* data, size_t size, const DecodeOptions& opt,
     }
     auto raw = std::make_unique<RawFile>();
     int ret = raw->open_buffer(const_cast<uint8_t*>(data), size);
+    // LibRaw fills in what is missing from a file cut short and calls it a success. Such a frame is part
+    // black and must not reach the stack. (A negative offset is how it reports the end of the file.)
+    bool cutShort = false;
+    raw->set_dataerror_handler([](void* flag, const char*, const INT64 offset) { if (offset < 0) *static_cast<bool*>(flag) = true; }, &cutShort);
     if (ret == LIBRAW_SUCCESS) ret = raw->unpack();
+    if (ret == LIBRAW_SUCCESS && cutShort) ret = LIBRAW_IO_ERROR;
     if (ret != LIBRAW_SUCCESS) {
         err = std::string("RAW decode failed: ") + libraw_strerror(ret);
         return false;

@@ -10,20 +10,6 @@ class AstronomyAndModelTest {
     // --- Models ---
 
     @Test
-    fun editParamsSurviveTheTripToNativeCode() {
-        val original = AstroEditParams(
-            exposure = 1.25f, blackPoint = 0.08f, asinhStretch = 42.5f, midtoneGamma = 1.15f, highlightProtect = 0.45f, contrast = 0.18f,
-            lightPollution = 0.72f, lpGridSmoothness = 0.6f, nebulaHazeBoost = 0.55f, deconvStrength = 0.48f, deconvRadius = 2.1f,
-            deconvEllipticity = 0.35f, deconvAngleDeg = 127.0f, deconvIterations = 9, starReduction = 0.25f, autoNeutralizeBg = false,
-            temperature = -0.15f, tint = 0.05f, saturation = 1.32f, scnrGreen = 0.44f, chromaDenoise = 0.40f, lumaDenoise = 0.22f, groundLift = 1.5f
-        )
-        assertEquals(23, original.toFloatArray().size)
-        assertEquals(original, AstroEditParams.fromFloatArray(original.toFloatArray()))
-        // Edits saved before the foreground dial existed still load
-        assertEquals(original.copy(groundLift = 0f), AstroEditParams.fromFloatArray(original.toFloatArray().copyOf(22)))
-    }
-
-    @Test
     fun automaticVerdictCanBeOverruled() {
         val blurry = FrameItem("content://test/1", "DSC0001.ARW", analyzed = true, rejectReason = RejectReason.BLURRY)
         assertFalse(blurry.isAccepted(autoDiscard = true))

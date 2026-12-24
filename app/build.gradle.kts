@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     id("com.android.application")
     id("org.jetbrains.kotlin.plugin.compose")
@@ -20,8 +22,8 @@ android {
         applicationId = "com.darksky.stacker"
         minSdk = 31
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 5
+        versionName = "1.4.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
@@ -38,13 +40,25 @@ android {
         }
     }
 
+    val keystore = rootProject.file("keystore.properties")
+    if (keystore.exists()) {
+        val keys = Properties().apply { keystore.inputStream().use { load(it) } }
+        signingConfigs.create("own") {
+            storeFile = rootProject.file(keys.getProperty("storeFile"))
+            storePassword = keys.getProperty("storePassword")
+            keyAlias = keys.getProperty("keyAlias")
+            keyPassword = keys.getProperty("keyPassword")
+        }
+    }
+
     buildTypes {
         release {
             // Shrinks the icon library to the few icons used, and lets Compose run at full speed
             isMinifyEnabled = true
             isShrinkResources = true
-            // Signed with the debug key so it installs straight from a build. Replace before publishing.
-            signingConfig = signingConfigs.getByName("debug")
+            // Your own key when keystore.properties exists (see docs/google-setup.md), otherwise the debug
+            // key, so that a build installs straight away.
+            signingConfig = signingConfigs.findByName("own") ?: signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -94,6 +108,9 @@ dependencies {
     // Coroutines
     implementation("org.jetbrains.kotlinx:kotlinx-coroutines-android:1.9.0")
 
+    // Sign-in for uploads to Google Drive and Photos
+    implementation("com.google.android.gms:play-services-auth:21.5.1")
+
     // CameraX for AR Sky Map overlay
     val cameraxVersion = "1.4.1"
     implementation("androidx.camera:camera-core:$cameraxVersion")
@@ -103,5 +120,6 @@ dependencies {
 
     // Unit testing
     testImplementation("junit:junit:4.13.2")
+    testImplementation("org.json:json:20240303") // the real thing; android.jar only has empty shells of it
     debugImplementation("androidx.compose.ui:ui-tooling")
 }

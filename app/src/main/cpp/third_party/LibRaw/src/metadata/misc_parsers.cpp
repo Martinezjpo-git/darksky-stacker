@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
  LibRaw uses code from dcraw.c -- Dave Coffin's raw photo decoder,
  dcraw.c is copyright 1997-2018 by Dave Coffin, dcoffin a cybercom o net.
@@ -487,9 +487,15 @@ void LibRaw::parse_broadcom()
   header.bayer_order = 0;
   fseek(ifp, 0xb0 - 0x20, SEEK_CUR);
   fread(&header, 1, sizeof(header), ifp);
-  raw_stride =
-      ((((((header.uwidth + header.padding_right) * 5) + 3) >> 2) + 0x1f) &
+  uint32_t raw_stride32 =
+      ((((((uint32_t(header.uwidth) + uint32_t(header.padding_right)) * 5) + 3) >> 2) + 0x1f) &
        (~0x1f));
+  if (raw_stride32 > 0xffff)
+  {
+	  is_raw = 0;
+	  return;
+  }
+  raw_stride = raw_stride32 & 0xffff;
   raw_width = width = header.uwidth;
   raw_height = height = header.uheight;
   filters = 0x16161616; /* default Bayer order is 2, BGGR */
@@ -628,7 +634,16 @@ void LibRaw::parse_raspberrypi()
 			case BRCM_BAYER_RAW10:
 				load_raw = &LibRaw::nokia_load_raw;
 				//4 pixels per 5 bytes
-				raw_stride = (((((header.h_width + header.padding_right) * 5) + 3) >> 2) + 31)&(~31);
+				{
+					uint32_t raw_stride32_raw10 =
+						(((((uint32_t(header.h_width) + uint32_t(header.padding_right)) * 5) + 3) >> 2) + 31) & (~31);
+					if (raw_stride32_raw10 > 0xffff)
+					{
+						is_raw = 0;
+						return;
+					}
+					raw_stride = raw_stride32_raw10 & 0xffff;
+				}
 				width = header.h_width;
 				raw_height = height = header.h_height;
 				is_raw = 1;
@@ -637,7 +652,16 @@ void LibRaw::parse_raspberrypi()
 			case BRCM_BAYER_RAW12:
 				load_raw = &LibRaw::rpi_load_raw12;
 				//2 pixels per 3 bytes
-				raw_stride = (((((header.h_width + header.padding_right) * 3) + 1) >> 1) + 31)&(~31);
+				{
+					uint32_t raw_stride32_raw12 =
+						(((((uint32_t(header.h_width) + uint32_t(header.padding_right)) * 3) + 1) >> 1) + 31) & (~31);
+					if (raw_stride32_raw12 > 0xffff)
+					{
+						is_raw = 0;
+						return;
+					}
+					raw_stride = raw_stride32_raw12 & 0xffff;
+				}
 				width = header.h_width;
 				raw_height = height = header.h_height;
 				is_raw = 1;
@@ -646,7 +670,16 @@ void LibRaw::parse_raspberrypi()
 			case BRCM_BAYER_RAW14:
 				load_raw = &LibRaw::rpi_load_raw14;
 				//4 pixels per 7 bytes
-				raw_stride = (((((header.h_width + header.padding_right) * 7) + 3) >> 2) + 31)&(~31);
+				{
+					uint32_t raw_stride32_raw14 =
+						(((((uint32_t(header.h_width) + uint32_t(header.padding_right)) * 7) + 3) >> 2) + 31) & (~31);
+					if (raw_stride32_raw14 > 0xffff)
+					{
+						is_raw = 0;
+						return;
+					}
+					raw_stride = raw_stride32_raw14 & 0xffff;
+				}
 				width = header.h_width;
 				raw_height = height = header.h_height;
 				is_raw = 1;

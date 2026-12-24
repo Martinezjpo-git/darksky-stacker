@@ -17,8 +17,11 @@ class ProjectRepository(private val context: Context) {
     private val projectsRoot: File
         get() = File(context.filesDir, "stack_projects").apply { mkdirs() }
 
-    fun getWorkDir(projectId: String): File =
-        File(projectsRoot, projectId).apply { mkdirs() }
+    /** Ids become folder names, and one may come from a file or an intent: nothing but letters, digits and dashes. */
+    fun getWorkDir(projectId: String): File {
+        require(projectId.isNotEmpty() && projectId.length <= 64 && projectId.all { it.isLetterOrDigit() || it == '-' || it == '_' }) { "not a project id" }
+        return File(projectsRoot, projectId).apply { mkdirs() }
+    }
 
     fun hasStackedOutput(projectId: String): Boolean =
         File(getWorkDir(projectId), "stacked_linear.bin").exists()
@@ -130,6 +133,8 @@ class ProjectRepository(private val context: Context) {
         put("lightFrames", JSONArray().apply { p.lightFrames.forEach { put(frameToJson(it)) } })
         put("darkFrames", JSONArray().apply { p.darkFrames.forEach { put(frameToJson(it)) } })
         put("darksCompleted", p.darksCompleted)
+        put("flatFrames", JSONArray().apply { p.flatFrames.forEach { put(frameToJson(it)) } })
+        put("flatsCompleted", p.flatsCompleted)
         put("referenceIndex", p.referenceIndex)
         put("autoReference", p.autoReference)
         put("engineVersion", p.engineVersion)
@@ -138,8 +143,8 @@ class ProjectRepository(private val context: Context) {
         put("width", p.width)
         put("height", p.height)
         put("lastError", p.lastError ?: JSONObject.NULL)
-        put("editParams", floatArrayToJson(p.editParams.toFloatArray()))
-        p.autoEditParams?.let { put("autoEditParams", floatArrayToJson(it.toFloatArray())) }
+        put("editParams", EditJson.write(p.editParams))
+        p.autoEditParams?.let { put("autoEditParams", EditJson.write(it)) }
     }
 
     private fun frameToJson(f: FrameItem): JSONObject = JSONObject().apply {
@@ -159,15 +164,6 @@ class ProjectRepository(private val context: Context) {
         put("p1", f.pass1Done)
         put("p2", f.pass2Done)
         put("stacked", f.stacked)
-    }
-
-    private fun floatArrayToJson(arr: FloatArray): JSONArray = JSONArray().apply {
-        arr.forEach { put(it.toDouble()) }
-    }
-
-    private fun jsonToFloatArray(arr: JSONArray?): FloatArray {
-        if (arr == null) return FloatArray(0)
-        return FloatArray(arr.length()) { arr.optDouble(it, 0.0).toFloat() }
     }
 
     private fun frameFromJson(o: JSONObject): FrameItem {
@@ -218,8 +214,8 @@ class ProjectRepository(private val context: Context) {
         val darksJson = o.optJSONArray("darkFrames")
         val darks = if (darksJson != null) List(darksJson.length()) { frameFromJson(darksJson.getJSONObject(it)) } else emptyList()
 
-        val epArr = jsonToFloatArray(o.optJSONArray("editParams"))
-        val aepArr = jsonToFloatArray(o.optJSONArray("autoEditParams"))
+        val flatsJson = o.optJSONArray("flatFrames")
+        val flats = if (flatsJson != null) List(flatsJson.length()) { frameFromJson(flatsJson.getJSONObject(it)) } else emptyList()
 
         return StackProject(
             id = o.getString("id"),
@@ -239,6 +235,8 @@ class ProjectRepository(private val context: Context) {
             lightFrames = lights,
             darkFrames = darks,
             darksCompleted = o.optInt("darksCompleted", 0),
+            flatFrames = flats,
+            flatsCompleted = o.optInt("flatsCompleted", 0),
             referenceIndex = o.optInt("referenceIndex", 0),
             autoReference = o.optBoolean("autoReference", true),
             engineVersion = engine,
@@ -247,8 +245,8 @@ class ProjectRepository(private val context: Context) {
             width = o.optInt("width", 0),
             height = o.optInt("height", 0),
             lastError = if (o.isNull("lastError")) null else o.optString("lastError"),
-            editParams = if (epArr.size >= 22) AstroEditParams.fromFloatArray(epArr) else AstroEditParams(),
-            autoEditParams = if (aepArr.size >= 22) AstroEditParams.fromFloatArray(aepArr) else null
+            editParams = EditJson.read(o.opt("editParams")) ?: AstroEditParams(),
+            autoEditParams = EditJson.read(o.opt("autoEditParams"))
         )
     }
 }

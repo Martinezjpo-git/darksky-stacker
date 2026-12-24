@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
  LibRaw is free software; you can redistribute it and/or modify
  it under the terms of the one of two licenses as you choose:
@@ -238,7 +238,7 @@ void LibRaw::Nikon_NRW_WBtag(int wb, int skip)
   return;
 }
 
-void LibRaw::parseNikonMakernote(INT64 base, int uptag, unsigned /*dng_writer */)
+void LibRaw::parseNikonMakernote(INT64 base, int uptag, unsigned dng_writer)
 {
 
   unsigned offset = 0, entries, tag, type, len;
@@ -563,7 +563,8 @@ uchar *cj_block, *ck_block;
       }
       stmread (imNikon.PictureControlName, 20, ifp);
       stmread (imNikon.PictureControlBase, 20, ifp);
-      if (!strncmp(imNikon.PictureControlBase, "STANDARD(HLG)", 13))
+      if (strstr(imNikon.PictureControlBase, "(HLG)"))
+      // if (!strncmp(imNikon.PictureControlBase, "STANDARD(HLG)", 13))
       {
         imCommon.ExposureCalibrationShift -= 2;
       }
@@ -684,7 +685,7 @@ photo shooting menu -> [Pixel shift shooting] :
         ilm.LensFStops = (float)imgdata.lens.nikon.LensFStops / 12.0f;
       }
     }
-    else if ((tag == 0x008c) || (tag == 0x0096))
+    else if (((tag == 0x008c) || (tag == 0x0096)) && (dng_writer == nonDNG))
     {
       meta_offset = ftell(ifp);
     }

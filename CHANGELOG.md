@@ -2,6 +2,59 @@
 
 All notable changes to **DarkSky Stacker** are documented in this file.
 
+## [1.4.0] - 2026-12-24
+
+Measured on a 2-core x86 machine. Not yet run on a phone.
+
+### Added
+- **Optional AI for stars and noise.** Two switches, off by default. A small neural network (1.1 MB, part of the app) runs in the engine on the phone, without internet or extra libraries. With both off, pictures come out exactly as before.
+  - On eight simulated skies it had not been trained on, seven kept their nebulae better than with the usual method. The error of the sky without stars fell to about a third (geometric mean). The eighth was a draw. These skies come from the same simulator as the training pictures.
+  - On a separately made crowded field of 70,000 stars the usual method stays ahead: 1.7% error against 2.2%.
+  - A 42 MP export takes 71 s with AI and 6 s without. The preview takes about 2 s when a switch is turned on.
+- The training code, in `ml/`.
+
+### Changed
+- Applying a look leaves the AI switches as they are.
+
+---
+
+## [1.3.0] - 2026-12-24
+
+Measured on synthetic pictures with a known right answer, on a 2-core x86 machine. Not yet run on a phone.
+
+### Added
+- **Stars, separate from the sky.** Hide faint stars, shrink them, remove halos, take them out, round off trailed ones, restore colour, remove fringes, add glow and spikes. In a crowded test field of 70,000 stars the rebuilt sky was within 1.8% (rms) of the true one.
+- Automatic settings now thin out crowded fields to about 4000 stars.
+- Generalised hyperbolic stretch, white point, shadows, highlights, vignette, and tone curves.
+- White balance from the stars or a tapped grey point, vibrance, colour mixer, colour grading.
+- Structure, dust lanes, core recovery, red nebulae, fine detail, dark corner correction, stripe and hot pixel removal.
+- Erase satellites, planes and spots with a finger.
+- Crop, straighten, turn, mirror.
+- Contrast, warmth, saturation, texture and noise removal for the foreground alone.
+- Ten looks, and saving your own.
+- PNG and FITS export, sizes for sharing, and starless or stars-only files for layering in other programs.
+- Sharing with any app, saving to any folder, and Google Drive and Google Photos, through their apps or directly ([setup](docs/google-setup.md)).
+- Flat frames.
+
+### Changed
+- Noise removal uses wavelets on the starless sky. At full strength it cut colour noise by 82% and grain error by 44% in the test field, and left the brightness of stars unchanged.
+- Sky detail tools no longer touch stars.
+- LibRaw updated from 0.22.3 to the development version of 21 December 2026, which adds newer Sony and Nikon formats.
+
+### Fixed
+- A dashed dark line along the horizon in previews and small exports.
+- RAW files that were cut short were stacked with the missing part black. They are now left out.
+
+### Security
+- Closed four published memory-safety faults in LibRaw 0.22.3 (CVE-2026-135167, CVE-2026-135177, CVE-2026-150694, CVE-2026-150718).
+- Damaged project files and settings can no longer crash the editor.
+- Projects are left out of cloud backups; Gradle and GitHub Actions are pinned. See [SECURITY.md](SECURITY.md).
+
+### Upgrading
+- Saved edits open with the same settings. Noise and star dials work better than before, so pictures can look slightly different.
+
+---
+
 ## [1.2.0] - 2026-12-24
 
 Timings are from a 2-core x86 machine with 12 synthetic 42 MP uncompressed DNG frames, 9 of them stacked, with pass 2. They have not been measured on a phone.

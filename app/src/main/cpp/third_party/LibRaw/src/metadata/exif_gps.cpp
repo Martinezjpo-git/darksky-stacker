@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
  LibRaw uses code from dcraw.c -- Dave Coffin's raw photo decoder,
  dcraw.c is copyright 1997-2018 by Dave Coffin, dcoffin a cybercom o net.
@@ -25,6 +25,8 @@ void LibRaw::parse_exif_interop(INT64 base)
 	INT64 save;
 	char value[4] = { 0,0,0,0 };
 	entries = get2();
+	if (entries > 32) 
+		return; // interop IFD is usually 1-2 entries
 	INT64 fsize = ifp->size();
 	while (entries--)
 	{
@@ -77,6 +79,10 @@ void LibRaw::parse_exif(INT64 base)
   entries = get2();
   if (!strncmp(make, "Hasselblad", 10) && (tiff_nifds > 3) && (entries > 512))
     return;
+
+  if (entries > 1024) // Is there any real EXIF w/ >1024 entries?
+	  return;
+
   INT64 fsize = ifp->size();
   while (entries--)
   {

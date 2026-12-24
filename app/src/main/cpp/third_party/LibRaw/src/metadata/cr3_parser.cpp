@@ -1,5 +1,5 @@
 /* -*- C++ -*-
- * Copyright 2019-2025 LibRaw LLC (info@libraw.org)
+ * Copyright 2019-2026 LibRaw LLC (info@libraw.org)
  *
 
  LibRaw is free software; you can redistribute it and/or modify
@@ -31,6 +31,9 @@ int LibRaw::selectCRXFrame(short trackNum, unsigned frameIndex)
   uint32_t stsc_index = 0;
   uint32_t current_sample = 0;
   crx_data_header_t *hdr = &libraw_internal_data.unpacker_data.crx_header[trackNum];
+
+  if (!hdr->stsc_count || !hdr->stsc_data)
+	  return -1;
 
   if (frameIndex >= hdr->sample_count)
     return -1;
@@ -245,8 +248,8 @@ int LibRaw::parseCR3_CTMD(short trackNum)
   int err = 0;
   short s_order = order;
   order = 0x4949;
-  uint32_t relpos_inDir = 0;
-  uint32_t relpos_inBox = 0;
+  INT64 relpos_inDir = 0;
+  INT64 relpos_inBox = 0;
   unsigned szItem, Tag, lTag;
   ushort tItem;
 
@@ -309,7 +312,8 @@ int LibRaw::parseCR3_CTMD(short trackNum)
           }
           if (callbacks.exif_cb)
           {
-            INT64 savepos = ifp->tell();
+            INT64 savepos = ifp->tell(); // savepos before 8byte unwind: next code will unwind too
+            fseek(ifp, -8L, SEEK_CUR); // unwind order + bad_hdr() check
             callbacks.exif_cb(callbacks.exifparser_data, (tItem << 20) | 0x80000 | 0x927c, 7, lTag-8, order, ifp, 
 				track.MediaOffset + relpos_inBox + 8);
             fseek(ifp, savepos, SEEK_SET);
@@ -575,6 +579,7 @@ int LibRaw::parseCR3(UINT64 oAtomList,
 			{
 				thumb_length = unsigned(szAtom - 56);
 				thumb_offset = ftell(ifp);
+				imgdata.thumbnail.tcolors = 3;
 				if (imgdata.thumbs_list.thumbcount < LIBRAW_THUMBNAIL_MAXCOUNT)
 				{
 					bool do_add = true;
@@ -587,13 +592,28 @@ int LibRaw::parseCR3(UINT64 oAtomList,
 					if (do_add)
 					{
 						int idx = imgdata.thumbs_list.thumbcount;
+						unsigned ww = (xdata[22] << 8) + xdata[23];
+						unsigned hh = (xdata[24] << 8) + xdata[25];
+						if (ww < 1 || ww > 16383 || hh < 1 || hh > 16383)
+						{
+							INT64 off = ifp->tell();
+							ifp->seek(thumb_offset, SEEK_SET);
+							struct jhead jh;
+							ljpeg_start(&jh, 1);
+							ifp->seek(off, SEEK_SET);
+							if (jh.wide && jh.high)
+							{
+								ww = jh.wide;
+								hh = jh.high;
+							}
+						}
 						imgdata.thumbs_list.thumblist[idx].tformat = LIBRAW_INTERNAL_THUMBNAIL_JPEG;
 						imgdata.thumbs_list.thumblist[idx].toffset = thumb_offset;
 						imgdata.thumbs_list.thumblist[idx].tlength = thumb_length;
 						imgdata.thumbs_list.thumblist[idx].tflip = 0xffff;
 						imgdata.thumbs_list.thumblist[idx].tmisc = (3 << 5) | 8; // 3 samples/8 bps
-						imgdata.thumbs_list.thumblist[idx].twidth = (xdata[22] << 8) + xdata[23];
-                        imgdata.thumbs_list.thumblist[idx].theight = (xdata[24] << 8) + xdata[25];
+						imgdata.thumbs_list.thumblist[idx].twidth = ww;
+                        imgdata.thumbs_list.thumblist[idx].theight = hh;
 						imgdata.thumbs_list.thumbcount++;
 					}
 				}
@@ -607,8 +627,11 @@ int LibRaw::parseCR3(UINT64 oAtomList,
     {
       nTrack++;
       TrackType = 0;
-      if (nTrack >= LIBRAW_CRXTRACKS_MAXCOUNT)
-        break;
+	  if (nTrack >= LIBRAW_CRXTRACKS_MAXCOUNT)
+	  {
+        err = -14;
+        goto fin;
+	  }
     }
     if (!strcmp(AtomNameStack, "moovuuid"))
     {
@@ -806,13 +829,26 @@ int LibRaw::parseCR3(UINT64 oAtomList,
       if (szAtomContent >= 12) {
         fseek(ifp, 4L, SEEK_CUR);
         int entries = get4();
-        if (entries < 1 || entries > 1000000)
+		if ((imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT) && imgdata.rawparams.cr3_maxframes > 0)
+		{
+			if (entries < 1)
+			{
+				err = -9;
+				goto fin;
+			}
+			else if (entries > imgdata.rawparams.cr3_maxframes)
+				entries = imgdata.rawparams.cr3_maxframes;
+		}
+        else if (entries < 1 || entries > 1000000) /* No dynamic limit or maxframes not set */
         {
           err =  -9;
           goto fin;
         }
 
-        current_track.stsc_data = (crx_sample_to_chunk_t*) calloc(entries * sizeof(crx_sample_to_chunk_t),1);
+		if(current_track.stsc_data)
+			current_track.stsc_data = (crx_sample_to_chunk_t*)realloc(current_track.stsc_data,entries * sizeof(crx_sample_to_chunk_t));
+		else
+			current_track.stsc_data = (crx_sample_to_chunk_t*) calloc(entries * sizeof(crx_sample_to_chunk_t),1);
         if(!current_track.stsc_data)
         {
           err =  -9;
@@ -834,6 +870,12 @@ int LibRaw::parseCR3(UINT64 oAtomList,
         fseek(ifp, 4L, SEEK_CUR);
         int sample_size = get4();
         int entries = get4();
+
+		// Limit at upper
+		if ((imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+			&& imgdata.rawparams.cr3_maxframes > 0 && entries > imgdata.rawparams.cr3_maxframes)
+			entries = imgdata.rawparams.cr3_maxframes;
+
         current_track.sample_count = entries;
 
         // if sample size is zero sample size is fixed
@@ -845,11 +887,24 @@ int LibRaw::parseCR3(UINT64 oAtomList,
         else
         {
           current_track.sample_size = 0;
-          if (entries < 1 || entries > 1000000) {
+
+		  if ((imgdata.rawparams.options & LIBRAW_RAWOPTIONS_CR3_DYNAMIC_FRAME_LIMIT)
+			  && imgdata.rawparams.cr3_maxframes > 0)
+		  {
+			  if (entries < 1)
+			  {
+                err = -10;
+                goto fin;
+			  }
+		  }
+          else if (entries < 1 || entries > 1000000) { // Std limit
             err = -10;
             goto fin;
           }
-          current_track.sample_sizes = (int32_t*)calloc(entries * sizeof(int32_t),1);
+		  if(current_track.sample_sizes)
+            current_track.sample_sizes = (int32_t *)realloc(current_track.sample_sizes,entries * sizeof(int32_t));
+		  else
+			  current_track.sample_sizes = (int32_t*)calloc(entries * sizeof(int32_t),1);
           if (!current_track.sample_sizes)
           {
             err = -10;
@@ -873,7 +928,11 @@ int LibRaw::parseCR3(UINT64 oAtomList,
           err = -11;
           goto fin;
         }
-        current_track.chunk_offsets = (INT64*)calloc(entries * sizeof(int64_t),1);
+		if(current_track.chunk_offsets)
+			current_track.chunk_offsets = (INT64*)realloc(current_track.chunk_offsets,entries * sizeof(int64_t));
+		else
+			current_track.chunk_offsets = (INT64 *)calloc(entries * sizeof(int64_t), 1);
+
         if(!current_track.chunk_offsets)
         {
           err = -11;
