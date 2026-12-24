@@ -5,22 +5,36 @@
 
 namespace darksky {
 
-// Detect stars in an image (optionally restricted to skyMask where mask[i] > 0.5)
-// and compute per-frame quality metrics (FWHM, trailing eccentricity, sky background, score).
+// Detects stars, measures each one at full frame resolution, and scores the frame.
+// skyMask is optional (nullptr or empty = whole frame is sky).
 void detectStarsAndQuality(
-    const ImageF32& img,
-    const std::vector<float>* skyMask, // optional, same dimensions as img or empty
+    const Frame& frame,
+    const MaskMap* skyMask,
     const QualityThresholds& thresholds,
     std::vector<Star>& outStars,
     FrameQuality& outQuality
 );
 
-// Align targetStars -> refStars using geometric triangle asterism hashing + RANSAC.
+// Same measurement on a float linear image (the finished stack), used to auto-tune deconvolution.
+void detectStarsAndQuality(
+    const float* rgb, int width, int height,
+    const MaskMap* skyMask,
+    const QualityThresholds& thresholds,
+    std::vector<Star>& outStars,
+    FrameQuality& outQuality
+);
+
+// Aligns targetStars -> refStars: triangle voting for the initial match, RANSAC, then an iterated
+// least-squares fit over every star. frameW/frameH bound the plausibility check on the result.
 Homography alignStars(
     const std::vector<Star>& refStars,
     const std::vector<Star>& targetStars,
     AlignmentModel model,
-    double inlierThresholdPx = 3.5
+    int frameW, int frameH
 );
+
+// Finds the horizon in a night frame. Returns a sky mask (255 = sky) and true when there is a clear
+// ground region, or false when the frame looks like sky only.
+bool detectSkyMask(const Frame& frame, int gridLongEdge, MaskMap& outMask);
 
 } // namespace darksky

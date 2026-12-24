@@ -3,15 +3,16 @@
 #include <algorithm>
 #include <atomic>
 #include <condition_variable>
-#include <functional>
+#include <deque>
+#include <memory>
 #include <mutex>
 #include <thread>
 #include <vector>
 
 namespace darksky {
 
-// Persistent low-overhead C++17 parallel-for thread pool tuned for Snapdragon 8 Gen 3
-// (uses up to 6 performance worker threads, leaving headroom for UI and RAW I/O prefetch).
+// Persistent parallel-for pool. Safe to call from several threads at once: frame decoders and the stacker
+// overlap, and each caller helps with its own job, so no call can starve or deadlock another.
 class ParallelPool {
 public:
     static ParallelPool& instance() {
@@ -23,75 +24,90 @@ public:
 
     // Execute fn(begin, end) across chunks of [start, end)
     template <typename Fn>
-    void parallelFor(int start, int end, Fn&& fn, int minChunk = 32) {
-        int total = end - start;
+    void parallelFor(int start, int end, Fn&& fn, int minChunk = 16) {
+        const int total = end - start;
         if (total <= 0) return;
-        int numThreads = threadCount();
-        if (total <= minChunk || numThreads <= 1) {
+        // ~4 chunks per thread lets fast big cores take more of the work than the little ones.
+        const int chunks = std::min((total + minChunk - 1) / std::max(1, minChunk), threadCount() * 4);
+        if (chunks <= 1 || mWorkers.empty()) {
             fn(start, end);
             return;
         }
 
-        // Split into 2 * numThreads dynamic chunks for good load balancing across big.LITTLE cores
-        int numTasks = std::min(total / std::max(1, minChunk), numThreads * 2);
-        if (numTasks <= 1) {
-            fn(start, end);
-            return;
-        }
-
-        std::atomic<int> nextTask{0};
-        std::atomic<int> remaining{numTasks};
-        int chunkSize = (total + numTasks - 1) / numTasks;
-
-        std::function<void()> workerBody = [&]() {
-            while (true) {
-                int t = nextTask.fetch_add(1, std::memory_order_relaxed);
-                if (t >= numTasks) break;
-                int b = start + t * chunkSize;
-                int e = std::min(end, b + chunkSize);
-                if (b < e) fn(b, e);
-                remaining.fetch_sub(1, std::memory_order_release);
-            }
-        };
+        auto job = std::make_shared<Job>();
+        job->start = start;
+        job->total = total;
+        job->chunks = chunks;
+        job->context = &fn;
+        job->invoke = [](void* ctx, int b, int e) { (*static_cast<std::remove_reference_t<Fn>*>(ctx))(b, e); };
 
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mCurrentJob = &workerBody;
-            mActiveEpoch++;
+            mJobs.push_back(job);
         }
-        mCv.notify_all();
+        mWake.notify_all();
 
-        // Calling thread also participates so zero threads sit idle
-        workerBody();
+        job->run();
 
-        // Wait for all chunks to complete
-        while (remaining.load(std::memory_order_acquire) > 0) {
-            std::this_thread::yield();
-        }
+        // Every chunk is claimed now; retire the job, then wait for chunks still running elsewhere.
         {
             std::lock_guard<std::mutex> lock(mMutex);
-            mCurrentJob = nullptr;
+            auto it = std::find(mJobs.begin(), mJobs.end(), job);
+            if (it != mJobs.end()) mJobs.erase(it);
+        }
+        for (int spin = 0; spin < 200 && job->done.load(std::memory_order_acquire) < chunks; ++spin) std::this_thread::yield();
+        if (job->done.load(std::memory_order_acquire) < chunks) {
+            std::unique_lock<std::mutex> lock(job->mutex);
+            job->finished.wait(lock, [&] { return job->done.load(std::memory_order_acquire) >= chunks; });
         }
     }
 
 private:
+    // Workers hold a shared_ptr, so one that wakes late finds a finished job rather than freed memory.
+    struct Job {
+        int start = 0, total = 0, chunks = 0;
+        void* context = nullptr;
+        void (*invoke)(void*, int, int) = nullptr;
+        std::atomic<int> next{0};
+        std::atomic<int> done{0};
+        std::mutex mutex;
+        std::condition_variable finished;
+
+        bool exhausted() const { return next.load(std::memory_order_relaxed) >= chunks; }
+
+        void run() {
+            for (;;) {
+                const int c = next.fetch_add(1, std::memory_order_relaxed);
+                if (c >= chunks) return;
+                const int b = start + static_cast<int>(static_cast<int64_t>(total) * c / chunks);
+                const int e = start + static_cast<int>(static_cast<int64_t>(total) * (c + 1) / chunks);
+                invoke(context, b, e);
+                if (done.fetch_add(1, std::memory_order_acq_rel) + 1 == chunks) {
+                    std::lock_guard<std::mutex> lock(mutex);
+                    finished.notify_all();
+                }
+            }
+        }
+    };
+
     ParallelPool() {
-        int hw = static_cast<int>(std::thread::hardware_concurrency());
-        int workers = std::clamp(hw - 2, 1, 5); // + calling thread = up to 6 active compute threads
+        const int hw = static_cast<int>(std::thread::hardware_concurrency());
+        const int workers = std::clamp(hw - 2, 1, 7); // leave headroom for the UI and file I/O
         mWorkers.reserve(workers);
         for (int i = 0; i < workers; ++i) {
-            mWorkers.emplace_back([this]() {
-                uint64_t seenEpoch = 0;
-                while (true) {
-                    std::function<void()>* job = nullptr;
+            mWorkers.emplace_back([this] {
+                for (;;) {
+                    std::shared_ptr<Job> job;
                     {
                         std::unique_lock<std::mutex> lock(mMutex);
-                        mCv.wait(lock, [&]() { return mStop || mActiveEpoch > seenEpoch; });
+                        mWake.wait(lock, [&] {
+                            while (!mJobs.empty() && mJobs.front()->exhausted()) mJobs.pop_front();
+                            return mStop || !mJobs.empty();
+                        });
                         if (mStop) return;
-                        seenEpoch = mActiveEpoch;
-                        job = mCurrentJob;
+                        job = mJobs.front();
                     }
-                    if (job) (*job)();
+                    job->run();
                 }
             });
         }
@@ -102,17 +118,14 @@ private:
             std::lock_guard<std::mutex> lock(mMutex);
             mStop = true;
         }
-        mCv.notify_all();
-        for (auto& t : mWorkers) {
-            if (t.joinable()) t.join();
-        }
+        mWake.notify_all();
+        for (auto& t : mWorkers) t.join();
     }
 
     std::vector<std::thread> mWorkers;
     std::mutex mMutex;
-    std::condition_variable mCv;
-    std::function<void()>* mCurrentJob = nullptr;
-    uint64_t mActiveEpoch = 0;
+    std::condition_variable mWake;
+    std::deque<std::shared_ptr<Job>> mJobs;
     bool mStop = false;
 };
 

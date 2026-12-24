@@ -1,254 +1,159 @@
 package com.darksky.stacker
 
 import android.Manifest
+import android.graphics.Color
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.SystemBarStyle
+import androidx.activity.compose.BackHandler
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
-import androidx.compose.foundation.layout.*
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
 import androidx.compose.material.icons.Icons
-import androidx.compose.material.icons.filled.*
+import androidx.compose.material.icons.filled.Bedtime
+import androidx.compose.material.icons.filled.Explore
+import androidx.compose.material.icons.filled.Layers
+import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
-import com.darksky.stacker.data.ProjectRepository
-import com.darksky.stacker.model.StackProject
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.darksky.stacker.service.StackingForegroundService
 import com.darksky.stacker.ui.screens.*
 import com.darksky.stacker.ui.theme.DarkSkyTheme
 
-sealed class AppRoute {
-    data object Home : AppRoute()
-    data class NewStack(val draft: StackProject? = null) : AppRoute()
-    data class SkyMaskPainter(val draft: StackProject) : AppRoute()
-    data class Editor(val projectId: String) : AppRoute()
-    data class FrameInspector(val projectId: String) : AppRoute()
-}
-
 class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
+        val bars = SystemBarStyle.dark(Color.TRANSPARENT)
+        enableEdgeToEdge(statusBarStyle = bars, navigationBarStyle = bars)
         setContent {
-            DarkSkyAppRoot()
+            val vm: AppViewModel = viewModel()
+            DarkSkyTheme(redNightMode = vm.redNightMode) { DarkSkyApp(vm) }
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun DarkSkyAppRoot() {
-    val context = LocalContext.current
-    val repo = remember { ProjectRepository(context) }
-
-    var redNightMode by remember { mutableStateOf(false) }
-    var homeTab by remember { mutableIntStateOf(0) } // 0 = Projects, 1 = Sky Map
-    var route by remember { mutableStateOf<AppRoute>(AppRoute.Home) }
-    var projects by remember { mutableStateOf(repo.listProjects()) }
-    val liveState by StackingForegroundService.liveState.collectAsState()
-
-    val notifPermLauncher = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
-    LaunchedEffect(Unit) {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
-            notifPermLauncher.launch(Manifest.permission.POST_NOTIFICATIONS)
+private fun DarkSkyApp(vm: AppViewModel) {
+    val askForNotifications = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) {}
+    val snackbar = remember { SnackbarHostState() }
+    LaunchedEffect(vm.message) {
+        vm.message?.let {
+            snackbar.showSnackbar(it)
+            vm.message = null
         }
     }
 
-    // Refresh project list whenever background service state updates
-    LaunchedEffect(liveState.status, liveState.currentFrame, liveState.isRunning) {
-        projects = repo.listProjects()
-    }
+    BackHandler(enabled = vm.route != AppRoute.Home) { vm.back() }
 
-    DarkSkyTheme(redNightMode = redNightMode) {
-        when (val r = route) {
-            is AppRoute.Home -> {
-                Scaffold(
-                    topBar = {
-                        TopAppBar(
-                            title = {
-                                Text(
-                                    if (homeTab == 0) "DarkSky Stacker" else "Live Sky Map",
-                                    fontWeight = FontWeight.Bold
-                                )
-                            },
-                            actions = {
-                                IconButton(onClick = { redNightMode = !redNightMode }) {
-                                    Icon(
-                                        Icons.Default.Visibility,
-                                        contentDescription = "Toggle Red Night-Vision Mode",
-                                        tint = if (redNightMode) Color(0xFFEF4444) else MaterialTheme.colorScheme.onSurfaceVariant
-                                    )
-                                }
-                            }
-                        )
-                    },
-                    bottomBar = {
-                        NavigationBar {
-                            NavigationBarItem(
-                                selected = homeTab == 0,
-                                onClick = { homeTab = 0 },
-                                icon = { Icon(Icons.Default.Layers, contentDescription = null) },
-                                label = { Text("Stacks") }
-                            )
-                            NavigationBarItem(
-                                selected = homeTab == 1,
-                                onClick = { homeTab = 1 },
-                                icon = { Icon(Icons.Default.Explore, contentDescription = null) },
-                                label = { Text("Sky Map") }
-                            )
-                        }
-                    }
-                ) { padding ->
-                    Box(Modifier.fillMaxSize().padding(padding)) {
-                        if (homeTab == 0) {
-                            ProjectsScreen(
-                                projects = projects,
-                                liveState = liveState,
-                                onNewStack = { route = AppRoute.NewStack(null) },
-                                onStartOrResume = { proj ->
-                                    StackingForegroundService.startOrResume(context, proj.id)
-                                },
-                                onPause = { StackingForegroundService.requestPause(context) },
-                                onOpenEditor = { proj -> route = AppRoute.Editor(proj.id) },
-                                onInspectFrames = { proj -> route = AppRoute.FrameInspector(proj.id) },
-                                onDeleteProject = { proj ->
-                                    repo.deleteProject(proj.id)
-                                    projects = repo.listProjects()
-                                }
-                            )
-                        } else {
-                            SkyMapScreen()
-                        }
-                    }
-                }
-            }
-
-            is AppRoute.NewStack -> {
-                NewStackScreen(
-                    initialProject = r.draft,
-                    onBack = { route = AppRoute.Home },
-                    onOpenSkyMaskPainter = { draft ->
-                        route = AppRoute.SkyMaskPainter(draft)
-                    },
-                    onCreateAndStart = { proj ->
-                        repo.saveProject(proj)
-                        projects = repo.listProjects()
-                        StackingForegroundService.startOrResume(context, proj.id)
-                        route = AppRoute.Home
-                    }
-                )
-            }
-
-            is AppRoute.SkyMaskPainter -> {
-                SkyMaskPainterScreen(
-                    project = r.draft,
-                    existingMask = repo.loadSkyMaskUiGrid(r.draft.id),
-                    onSaveMask = { arr, w, h ->
-                        repo.saveSkyMaskUiGrid(r.draft.id, arr, w, h)
-                        route = AppRoute.NewStack(r.draft.copy(hasCustomSkyMask = true))
-                    },
-                    onBack = { route = AppRoute.NewStack(r.draft) }
-                )
-            }
-
-            is AppRoute.Editor -> {
-                val proj = repo.loadProject(r.projectId)
-                if (proj != null) {
-                    DarkSkyEditorScreen(
-                        project = proj,
-                        repo = repo,
-                        onSaveParams = { updatedParams ->
-                            repo.loadProject(r.projectId)?.let { latest ->
-                                repo.saveProject(latest.copy(editParams = updatedParams))
-                            }
-                        },
-                        onBack = {
-                            projects = repo.listProjects()
-                            route = AppRoute.Home
-                        }
-                    )
-                } else {
-                    route = AppRoute.Home
-                }
-            }
-
-            is AppRoute.FrameInspector -> {
-                val proj = repo.loadProject(r.projectId)
-                if (proj != null) {
-                    FrameQualityInspectorScreen(
-                        project = proj,
-                        onToggleOverride = { idx, keep ->
-                            val updated = proj.lightFrames.toMutableList()
-                            updated[idx] = updated[idx].copy(userOverrideKeep = keep)
-                            repo.saveProject(proj.copy(lightFrames = updated))
-                            projects = repo.listProjects()
-                            route = AppRoute.FrameInspector(proj.id)
-                        },
-                        onBack = { route = AppRoute.Home }
-                    )
-                } else {
-                    route = AppRoute.Home
-                }
-            }
+    when (val route = vm.route) {
+        AppRoute.Home -> Home(vm, snackbar)
+        AppRoute.NewStack -> vm.draft?.let { draft ->
+            NewStackScreen(
+                draft = draft,
+                busy = vm.pickingFiles,
+                snackbar = snackbar,
+                onChange = { vm.draft = it },
+                onPickFolder = vm::addFolder,
+                onPickFiles = vm::addFiles,
+                onPickDarks = vm::addDarks,
+                onClearDarks = vm::clearDarks,
+                onPaintMask = { vm.route = AppRoute.SkyMaskPainter },
+                onStart = {
+                    // Asked here, when there is about to be progress to show
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) askForNotifications.launch(Manifest.permission.POST_NOTIFICATIONS)
+                    vm.startDraft()
+                },
+                onBack = vm::back
+            )
+        }
+        AppRoute.SkyMaskPainter -> vm.draft?.let { draft ->
+            SkyMaskPainterScreen(
+                project = draft,
+                repo = vm.repo,
+                onSaved = {
+                    vm.draft = draft.copy(hasCustomSkyMask = true)
+                    vm.back()
+                },
+                onBack = vm::back
+            )
+        }
+        is AppRoute.Editor -> vm.project(route.projectId)?.let { project ->
+            EditorScreen(project = project, repo = vm.repo, onProjectChanged = { edit -> vm.change(project.id, edit) }, onBack = vm::back)
+        }
+        is AppRoute.Frames -> vm.project(route.projectId)?.let { project ->
+            FramesScreen(
+                project = project,
+                running = StackingForegroundService.liveState.collectAsState().value.let { it.isRunning && it.activeProjectId == project.id },
+                onSetOverride = { i, keep -> vm.setOverride(project.id, i, keep) },
+                onRestack = { vm.restack(project.id) },
+                onBack = vm::back
+            )
         }
     }
 }
 
+private data class HomeTab(val title: String, val label: String, val icon: androidx.compose.ui.graphics.vector.ImageVector)
+
+private val homeTabs = listOf(
+    HomeTab("Stacks", "Stacks", Icons.Default.Layers),
+    HomeTab("Tonight", "Tonight", Icons.Default.Bedtime),
+    HomeTab("Sky map", "Sky map", Icons.Default.Explore)
+)
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun FrameQualityInspectorScreen(
-    project: StackProject,
-    onToggleOverride: (Int, Boolean?) -> Unit,
-    onBack: () -> Unit
-) {
+private fun Home(vm: AppViewModel, snackbar: SnackbarHostState) {
     Scaffold(
         topBar = {
             TopAppBar(
-                title = { Text("Frame Quality (${project.acceptedCount}/${project.totalLightFrames} Kept)") },
-                navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(Icons.Default.ArrowBack, contentDescription = "Back") }
-                }
-            )
-        }
-    ) { padding ->
-        LazyColumn(
-            modifier = Modifier.fillMaxSize().padding(padding),
-            contentPadding = PaddingValues(14.dp),
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            itemsIndexed(project.lightFrames) { idx, frame ->
-                val kept = frame.isAccepted(project.autoDiscardBadFrames)
-                Card {
-                    Row(
-                        Modifier.fillMaxWidth().padding(12.dp),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(Modifier.weight(1f)) {
-                            Text(frame.displayName, fontWeight = FontWeight.Medium, fontSize = 13.sp)
-                            Text(
-                                if (frame.analyzed)
-                                    "Score ${frame.qualityScore.toInt()} • ${frame.starCount} stars • FWHM ${String.format("%.1f", frame.medianFwhm)} • Trail ${String.format("%.2f", frame.medianEccentricity)} • ${frame.rejectReason.label}"
-                                else "Pending analysis",
-                                fontSize = 11.sp,
-                                color = if (kept) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.error
-                            )
-                        }
-                        Switch(
-                            checked = kept,
-                            onCheckedChange = { newKeep -> onToggleOverride(idx, newKeep) }
+                title = { Text(homeTabs[vm.homeTab].title) },
+                actions = {
+                    IconButton(onClick = { vm.redNightMode = !vm.redNightMode }) {
+                        Icon(
+                            Icons.Default.Visibility,
+                            contentDescription = if (vm.redNightMode) "Turn off red night vision" else "Turn on red night vision",
+                            tint = if (vm.redNightMode) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
                         )
                     }
                 }
+            )
+        },
+        bottomBar = {
+            NavigationBar {
+                homeTabs.forEachIndexed { i, tab ->
+                    NavigationBarItem(
+                        selected = vm.homeTab == i,
+                        onClick = { vm.homeTab = i },
+                        icon = { Icon(tab.icon, contentDescription = null) },
+                        label = { Text(tab.label) }
+                    )
+                }
+            }
+        },
+        snackbarHost = { SnackbarHost(snackbar) }
+    ) { padding ->
+        Box(Modifier.fillMaxSize().padding(padding)) {
+            when (vm.homeTab) {
+                0 -> ProjectsScreen(
+                    projects = vm.projects,
+                    repo = vm.repo,
+                    onNewStack = vm::newStack,
+                    onStart = { vm.start(it.id) },
+                    onPause = { StackingForegroundService.requestPause() },
+                    onOpenEditor = { vm.route = AppRoute.Editor(it.id) },
+                    onOpenFrames = { vm.route = AppRoute.Frames(it.id) },
+                    onRestack = { vm.restack(it.id) },
+                    onDelete = { vm.delete(it.id) }
+                )
+                1 -> TonightScreen()
+                else -> SkyMapScreen()
             }
         }
     }

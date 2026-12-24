@@ -10,6 +10,10 @@ import java.nio.ByteOrder
 
 class ProjectRepository(private val context: Context) {
 
+    private companion object {
+        val WRITE_LOCK = Any() // shared by the activity's and the service's instances
+    }
+
     private val projectsRoot: File
         get() = File(context.filesDir, "stack_projects").apply { mkdirs() }
 
@@ -41,30 +45,36 @@ class ProjectRepository(private val context: Context) {
         return Triple(arr, w, h)
     }
 
-    fun clearCheckpointBuffers(projectId: String): Long {
-        val dir = getWorkDir(projectId)
-        val names = listOf(
-            "sky_sum.bin", "sky_sq.bin", "sky_w.bin",
-            "gnd_sum.bin", "gnd_w.bin", "p1_mean.bin",
-            "p1_std.bin", "sky_p2_sum.bin", "sky_p2_w.bin", "dark_sum.bin"
-        )
+    /** Decoded frames kept between pass 1 and pass 2. In the cache folder, so Android may reclaim it. */
+    fun frameCacheDir(projectId: String): File = File(context.cacheDir, "frames/$projectId")
+
+    private fun temporaryFiles(projectId: String): List<File> {
+        val keep = setOf("project.json", "stacked_linear.bin", "sky_mask.map", "ui_sky_mask.bin", "cover.jpg")
+        return getWorkDir(projectId).listFiles().orEmpty().filter { it.isFile && it.name !in keep } +
+            frameCacheDir(projectId).listFiles().orEmpty()
+    }
+
+    fun temporaryBytes(projectId: String): Long = temporaryFiles(projectId).sumOf { it.length() }
+
+    /** Deletes checkpoints and cached frames. Photos, settings and the finished stack stay. */
+    fun clearTemporaryFiles(projectId: String): Long {
         var freed = 0L
-        for (n in names) {
-            val f = File(dir, n)
-            if (f.exists()) {
-                freed += f.length()
-                f.delete()
-            }
+        for (f in temporaryFiles(projectId)) {
+            val size = f.length()
+            if (f.delete()) freed += size
         }
+        frameCacheDir(projectId).delete()
         return freed
     }
+
+    fun coverFile(projectId: String): File = File(getWorkDir(projectId), "cover.jpg")
 
     fun listProjects(): List<StackProject> {
         val dirs = projectsRoot.listFiles()?.filter { it.isDirectory } ?: return emptyList()
         return dirs.mapNotNull { dir ->
             val f = File(dir, "project.json")
             if (f.exists()) runCatching { fromJson(JSONObject(f.readText())) }.getOrNull() else null
-        }.sortedByDescending { it.updatedAtMs }
+        }.sortedByDescending { it.createdAtMs }
     }
 
     fun loadProject(projectId: String): StackProject? {
@@ -73,18 +83,27 @@ class ProjectRepository(private val context: Context) {
         return runCatching { fromJson(JSONObject(f.readText())) }.getOrNull()
     }
 
-    fun saveProject(project: StackProject) {
+    fun saveProject(project: StackProject) = synchronized(WRITE_LOCK) {
         val updated = project.copy(updatedAtMs = System.currentTimeMillis())
         val dir = getWorkDir(updated.id)
         val tmp = File(dir, "project.json.tmp")
-        val target = File(dir, "project.json")
-        tmp.writeText(toJson(updated).toString(2))
-        if (target.exists()) target.delete()
-        tmp.renameTo(target)
+        tmp.writeText(serialize(updated))
+        // rename() replaces the old file in one step, so there is never a moment without a valid project
+        tmp.renameTo(File(dir, "project.json"))
+        Unit
     }
+
+    /** Reads, changes and writes a project as one step, so the editor and the stacker cannot undo each other. */
+    fun update(projectId: String, change: (StackProject) -> StackProject): StackProject? = synchronized(WRITE_LOCK) {
+        loadProject(projectId)?.let(change)?.also { saveProject(it) }
+    }
+
+    fun serialize(project: StackProject): String = toJson(project).toString()
+    fun deserialize(json: String): StackProject? = runCatching { fromJson(JSONObject(json)) }.getOrNull()
 
     fun deleteProject(projectId: String) {
         getWorkDir(projectId).deleteRecursively()
+        frameCacheDir(projectId).deleteRecursively()
     }
 
     private fun toJson(p: StackProject): JSONObject = JSONObject().apply {
@@ -107,12 +126,13 @@ class ProjectRepository(private val context: Context) {
             put("maxEccentricity", p.thresholds.maxEccentricity.toDouble())
             put("maxSkyBackground", p.thresholds.maxSkyBackground.toDouble())
             put("starDetectSigma", p.thresholds.starDetectSigma.toDouble())
-            put("keepTopPercent", p.thresholds.keepTopPercent)
         })
         put("lightFrames", JSONArray().apply { p.lightFrames.forEach { put(frameToJson(it)) } })
         put("darkFrames", JSONArray().apply { p.darkFrames.forEach { put(frameToJson(it)) } })
         put("darksCompleted", p.darksCompleted)
         put("referenceIndex", p.referenceIndex)
+        put("autoReference", p.autoReference)
+        put("engineVersion", p.engineVersion)
         put("status", p.status.name)
         put("sigmaPass2Started", p.sigmaPass2Started)
         put("width", p.width)
@@ -135,9 +155,10 @@ class ProjectRepository(private val context: Context) {
         put("reject", f.rejectReason.code)
         put("inliers", f.inliers)
         put("override", f.userOverrideKeep ?: JSONObject.NULL)
-        put("H", JSONArray().apply { f.homography.forEach { put(it) } })
+        if (f.pass1Done) put("T", JSONArray().apply { f.transform.forEach { put(it) } })
         put("p1", f.pass1Done)
         put("p2", f.pass2Done)
+        put("stacked", f.stacked)
     }
 
     private fun floatArrayToJson(arr: FloatArray): JSONArray = JSONArray().apply {
@@ -150,13 +171,12 @@ class ProjectRepository(private val context: Context) {
     }
 
     private fun frameFromJson(o: JSONObject): FrameItem {
-        val hArr = o.optJSONArray("H")
-        val h = if (hArr != null && hArr.length() == 9) {
-            DoubleArray(9) { hArr.optDouble(it, if (it % 4 == 0) 1.0 else 0.0) }
-        } else {
-            doubleArrayOf(1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0)
-        }
+        val saved = o.optJSONArray("T")
+        val identity = IDENTITY_TRANSFORM
+        val transform = if (saved != null && saved.length() == 12) DoubleArray(12) { saved.optDouble(it, identity[it]) } else identity
         val ov = if (o.isNull("override")) null else o.optBoolean("override")
+        val done = o.optBoolean("p1", false)
+        val reason = RejectReason.fromCode(o.optInt("reject", 0))
         return FrameItem(
             uriString = o.getString("uri"),
             displayName = o.optString("name", "frame"),
@@ -167,27 +187,31 @@ class ProjectRepository(private val context: Context) {
             medianEccentricity = o.optDouble("ecc", 0.0).toFloat(),
             skyBackground = o.optDouble("skyBg", 0.0).toFloat(),
             qualityScore = o.optDouble("score", 0.0).toFloat(),
-            rejectReason = RejectReason.fromCode(o.optInt("reject", 0)),
+            rejectReason = reason,
             inliers = o.optInt("inliers", 0),
             userOverrideKeep = ov,
-            homography = h,
-            pass1Done = o.optBoolean("p1", false),
-            pass2Done = o.optBoolean("p2", false)
+            transform = transform,
+            pass1Done = done,
+            pass2Done = o.optBoolean("p2", false),
+            stacked = o.optBoolean("stacked", done && (ov ?: (reason == RejectReason.OK)))
         )
     }
 
     private fun fromJson(o: JSONObject): StackProject {
+        val engine = o.optInt("engineVersion", 1)
+        val preset = runCatching { QualityPreset.valueOf(o.optString("qualityPreset", "AUTO_BALANCED")) }.getOrDefault(QualityPreset.AUTO_BALANCED)
         val th = o.optJSONObject("thresholds")
-        val thresholds = if (th != null) {
+        val defaults = QualityThresholds.forPreset(preset)
+        // Version 1 measured star size differently, so its numbers cannot be carried over.
+        val thresholds = if (th != null && engine >= 2) {
             QualityThresholds(
-                minStars = th.optInt("minStars", 12),
-                maxFwhm = th.optDouble("maxFwhm", 7.5).toFloat(),
-                maxEccentricity = th.optDouble("maxEccentricity", 0.58).toFloat(),
-                maxSkyBackground = th.optDouble("maxSkyBackground", 0.35).toFloat(),
-                starDetectSigma = th.optDouble("starDetectSigma", 5.0).toFloat(),
-                keepTopPercent = th.optInt("keepTopPercent", 85)
+                minStars = th.optInt("minStars", defaults.minStars),
+                maxFwhm = th.optDouble("maxFwhm", defaults.maxFwhm.toDouble()).toFloat(),
+                maxEccentricity = th.optDouble("maxEccentricity", defaults.maxEccentricity.toDouble()).toFloat(),
+                maxSkyBackground = th.optDouble("maxSkyBackground", defaults.maxSkyBackground.toDouble()).toFloat(),
+                starDetectSigma = th.optDouble("starDetectSigma", defaults.starDetectSigma.toDouble()).toFloat()
             )
-        } else QualityThresholds()
+        } else defaults
 
         val lightsJson = o.optJSONArray("lightFrames")
         val lights = if (lightsJson != null) List(lightsJson.length()) { frameFromJson(lightsJson.getJSONObject(it)) } else emptyList()
@@ -210,12 +234,14 @@ class ProjectRepository(private val context: Context) {
             skyMaskFeatherPx = o.optDouble("skyMaskFeatherPx", 18.0).toFloat(),
             hasCustomSkyMask = o.optBoolean("hasCustomSkyMask", false),
             autoDiscardBadFrames = o.optBoolean("autoDiscardBadFrames", true),
-            qualityPreset = runCatching { QualityPreset.valueOf(o.optString("qualityPreset", "AUTO_BALANCED")) }.getOrDefault(QualityPreset.AUTO_BALANCED),
+            qualityPreset = preset,
             thresholds = thresholds,
             lightFrames = lights,
             darkFrames = darks,
             darksCompleted = o.optInt("darksCompleted", 0),
             referenceIndex = o.optInt("referenceIndex", 0),
+            autoReference = o.optBoolean("autoReference", true),
+            engineVersion = engine,
             status = runCatching { ProjectStatus.valueOf(o.optString("status", "DRAFT")) }.getOrDefault(ProjectStatus.DRAFT),
             sigmaPass2Started = o.optBoolean("sigmaPass2Started", false),
             width = o.optInt("width", 0),

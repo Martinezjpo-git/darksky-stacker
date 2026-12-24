@@ -20,19 +20,19 @@ android {
         applicationId = "com.darksky.stacker"
         minSdk = 31
         targetSdk = 35
-        versionCode = 1
-        versionName = "1.0.0"
+        versionCode = 3
+        versionName = "1.2.0"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
 
         ndk {
-            // Galaxy S24 Ultra (Snapdragon 8 Gen 3) is arm64-v8a; include x86_64 for emulator testing
+            // arm64-v8a for phones, x86_64 for the emulator
             abiFilters += listOf("arm64-v8a", "x86_64")
         }
 
         externalNativeBuild {
             cmake {
-                cppFlags += listOf("-std=c++17", "-O3", "-fexceptions", "-frtti")
+                cppFlags += listOf("-std=c++17", "-fexceptions", "-frtti")
                 arguments += listOf("-DANDROID_STL=c++_shared")
             }
         }
@@ -40,7 +40,11 @@ android {
 
     buildTypes {
         release {
-            isMinifyEnabled = false
+            // Shrinks the icon library to the few icons used, and lets Compose run at full speed
+            isMinifyEnabled = true
+            isShrinkResources = true
+            // Signed with the debug key so it installs straight from a build. Replace before publishing.
+            signingConfig = signingConfigs.getByName("debug")
             proguardFiles(
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
@@ -76,9 +80,9 @@ dependencies {
 
     implementation("androidx.core:core-ktx:1.15.0")
     implementation("androidx.lifecycle:lifecycle-runtime-ktx:2.8.7")
+    implementation("androidx.lifecycle:lifecycle-runtime-compose:2.8.7")
     implementation("androidx.lifecycle:lifecycle-viewmodel-compose:2.8.7")
     implementation("androidx.activity:activity-compose:1.10.1")
-    implementation("androidx.documentfile:documentfile:1.0.1")
 
     // Jetpack Compose + Material 3
     implementation("androidx.compose.ui:ui")

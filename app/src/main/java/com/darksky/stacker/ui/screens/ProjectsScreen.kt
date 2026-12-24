@@ -1,139 +1,129 @@
 package com.darksky.stacker.ui.screens
 
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.*
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.graphics.asImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
+import com.darksky.stacker.data.ProjectRepository
 import com.darksky.stacker.model.*
 import com.darksky.stacker.service.ServiceLiveState
+import com.darksky.stacker.service.StackingForegroundService
+import com.darksky.stacker.service.formatDuration
+import com.darksky.stacker.ui.components.SharpnessChart
+import com.darksky.stacker.ui.components.Stat
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 @Composable
 fun ProjectsScreen(
-    projects: List<StackProject>,
-    liveState: ServiceLiveState,
+    projects: List<StackProject>?,
+    repo: ProjectRepository,
     onNewStack: () -> Unit,
-    onStartOrResume: (StackProject) -> Unit,
+    onStart: (StackProject) -> Unit,
     onPause: () -> Unit,
     onOpenEditor: (StackProject) -> Unit,
-    onInspectFrames: (StackProject) -> Unit,
-    onDeleteProject: (StackProject) -> Unit
+    onOpenFrames: (StackProject) -> Unit,
+    onRestack: (StackProject) -> Unit,
+    onDelete: (StackProject) -> Unit
 ) {
-    Box(modifier = Modifier.fillMaxSize()) {
-        LazyColumn(
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(16.dp, 12.dp, 16.dp, 88.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            if (liveState.isRunning && liveState.activeProjectId != null) {
-                item {
-                    ActiveStackBanner(liveState = liveState, onPause = onPause)
+    val live by StackingForegroundService.liveState.collectAsState()
+    Box(Modifier.fillMaxSize()) {
+        when {
+            projects == null -> Unit // still loading: a blank moment is calmer than a flash of "nothing here"
+            projects.isEmpty() -> EmptyState(onNewStack, Modifier.align(Alignment.Center))
+            else -> {
+                LazyColumn(
+                    Modifier.fillMaxSize(),
+                    contentPadding = PaddingValues(start = 16.dp, top = 8.dp, end = 16.dp, bottom = 96.dp),
+                    verticalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    items(projects, key = { it.id }) { p ->
+                        if (live.isRunning && live.activeProjectId == p.id) {
+                            RunningCard(live, onPause, onOpenFrames = { onOpenFrames(p) })
+                        } else {
+                            ProjectCard(p, repo, { onStart(p) }, { onOpenEditor(p) }, { onOpenFrames(p) }, { onRestack(p) }, { onDelete(p) })
+                        }
+                    }
                 }
-            }
-
-            if (projects.isEmpty()) {
-                item {
-                    EmptyProjectsCard(onNewStack = onNewStack)
-                }
-            } else {
-                items(projects, key = { it.id }) { proj ->
-                    val isThisActive = liveState.isRunning && liveState.activeProjectId == proj.id
-                    ProjectCard(
-                        project = proj,
-                        isRunningNow = isThisActive,
-                        liveState = if (isThisActive) liveState else null,
-                        onStartOrResume = { onStartOrResume(proj) },
-                        onPause = onPause,
-                        onOpenEditor = { onOpenEditor(proj) },
-                        onInspectFrames = { onInspectFrames(proj) },
-                        onDelete = { onDeleteProject(proj) }
-                    )
-                }
+                ExtendedFloatingActionButton(
+                    onClick = onNewStack,
+                    icon = { Icon(Icons.Default.Add, contentDescription = null) },
+                    text = { Text("New stack") },
+                    modifier = Modifier.align(Alignment.BottomEnd).padding(16.dp)
+                )
             }
         }
+    }
+}
 
-        ExtendedFloatingActionButton(
-            onClick = onNewStack,
-            icon = { Icon(Icons.Default.Add, contentDescription = null) },
-            text = { Text("New Stack") },
-            modifier = Modifier
-                .align(Alignment.BottomEnd)
-                .padding(16.dp)
+@Composable
+private fun EmptyState(onNewStack: () -> Unit, modifier: Modifier) {
+    Column(modifier.padding(32.dp), horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        Text("Stack your first night", style = MaterialTheme.typography.headlineSmall)
+        Text(
+            "Pick a folder of RAW or JPEG photos taken one after another. DarkSky finds the stars, lines them up and averages the noise away.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center
         )
+        Button(onClick = onNewStack) { Text("New stack") }
     }
 }
 
+/** The stack in progress, with the picture building up as frames are added. */
 @Composable
-private fun ActiveStackBanner(liveState: ServiceLiveState, onPause: () -> Unit) {
-    Card(
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer),
-        shape = RoundedCornerShape(16.dp)
-    ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text("Stacking in Background", fontSize = 11.sp, color = MaterialTheme.colorScheme.primary)
-                    Text(liveState.projectName, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                }
-                AssistChip(
-                    onClick = {},
-                    label = { Text(liveState.thermalStatusLabel, fontSize = 11.sp) }
+private fun RunningCard(live: ServiceLiveState, onPause: () -> Unit, onOpenFrames: () -> Unit) {
+    val view by StackingForegroundService.liveView.collectAsState()
+    Surface(color = MaterialTheme.colorScheme.surfaceContainerHigh, shape = MaterialTheme.shapes.large) {
+        Column {
+            view?.let {
+                Image(
+                    it.asImageBitmap(),
+                    contentDescription = "The stack so far",
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(maxOf(it.width.toFloat() / it.height, 1.2f))
                 )
             }
-            Text(liveState.phaseLabel, fontSize = 13.sp)
-            LinearProgressIndicator(
-                progress = { liveState.overallProgress.coerceIn(0f, 1f) },
-                modifier = Modifier.fillMaxWidth()
-            )
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                val etaText = if (liveState.etaSeconds > 0) "ETA ${liveState.etaSeconds / 60}m ${liveState.etaSeconds % 60}s" else "Calculating ETA..."
-                Text(
-                    "Kept ${liveState.acceptedCount} • Discarded ${liveState.discardedCount} • $etaText",
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.onPrimaryContainer
-                )
-                FilledTonalButton(onClick = onPause) {
-                    Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(4.dp))
-                    Text("Pause")
+            Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                Column {
+                    Text(live.projectName, style = MaterialTheme.typography.titleLarge, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(live.phaseLabel, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-            }
-        }
-    }
-}
-
-@Composable
-private fun EmptyProjectsCard(onNewStack: () -> Unit) {
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
-    ) {
-        Column(
-            Modifier.padding(24.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = MaterialTheme.colorScheme.primary, modifier = Modifier.size(44.dp))
-            Text("Ready for Dark Skies", fontWeight = FontWeight.Bold, fontSize = 18.sp)
-            Text(
-                "Pick your Sony .ARW or RAW night photos to stack Milky Way landscapes, deep-sky nebulae, or star trails — right on your phone with background Pause & Resume.",
-                fontSize = 13.sp,
-                color = MaterialTheme.colorScheme.onSurfaceVariant
-            )
-            Button(onClick = onNewStack) {
-                Icon(Icons.Default.AddPhotoAlternate, contentDescription = null)
-                Spacer(Modifier.width(8.dp))
-                Text("Create First Stack")
+                LinearProgressIndicator(progress = { live.overallProgress }, modifier = Modifier.fillMaxWidth())
+                Row(horizontalArrangement = Arrangement.SpaceBetween, modifier = Modifier.fillMaxWidth()) {
+                    Stat("${live.acceptedCount}", "stacked")
+                    Stat("${live.discardedCount}", "left out")
+                    Stat(if (live.etaSeconds > 0) formatDuration(live.etaSeconds) else "–", "remaining")
+                    Stat(live.thermalLabel, "phone")
+                }
+                if (live.history.size >= 2) {
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        SharpnessChart(live.history, live.totalFrames, Modifier.fillMaxWidth().height(40.dp))
+                        Text("Star size per frame, shorter is sharper", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    FilledTonalButton(onClick = onPause, enabled = !live.pauseRequested, modifier = Modifier.weight(1f)) {
+                        Text(if (live.pauseRequested) "Pausing after this frame" else "Pause")
+                    }
+                    if (live.history.isNotEmpty()) TextButton(onClick = onOpenFrames) { Text("Frames") }
+                }
             }
         }
     }
@@ -142,113 +132,87 @@ private fun EmptyProjectsCard(onNewStack: () -> Unit) {
 @Composable
 private fun ProjectCard(
     project: StackProject,
-    isRunningNow: Boolean,
-    liveState: ServiceLiveState?,
-    onStartOrResume: () -> Unit,
-    onPause: () -> Unit,
+    repo: ProjectRepository,
+    onStart: () -> Unit,
     onOpenEditor: () -> Unit,
-    onInspectFrames: () -> Unit,
+    onOpenFrames: () -> Unit,
+    onRestack: () -> Unit,
     onDelete: () -> Unit
 ) {
+    var menuOpen by remember { mutableStateOf(false) }
     var confirmDelete by remember { mutableStateOf(false) }
-    val progress = liveState?.overallProgress ?: project.overallProgress()
+    var confirmRestack by remember { mutableStateOf(false) }
+    val finished = project.status == ProjectStatus.COMPLETED
+    val cover by produceState<Bitmap?>(null, project.id, project.updatedAtMs) {
+        if (finished) value = withContext(Dispatchers.IO) { repo.coverFile(project.id).takeIf { it.exists() }?.let { BitmapFactory.decodeFile(it.path) } }
+    }
 
-    Card(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(16.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.surface)
+    Surface(
+        onClick = if (finished) onOpenEditor else onStart,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+        shape = MaterialTheme.shapes.large
     ) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween, verticalAlignment = Alignment.CenterVertically) {
-                Column(Modifier.weight(1f)) {
-                    Text(project.name, fontWeight = FontWeight.Bold, fontSize = 16.sp)
-                    Text(
-                        "${project.mode.label} • ${project.totalLightFrames} lights" +
-                            (if (project.darkFrames.isNotEmpty()) " + ${project.darkFrames.size} darks" else "") +
-                            " • ${if (project.resolutionMode.halfSize) "10 MP" else "Full Res"}",
-                        fontSize = 12.sp,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-                val badgeColor = when (project.status) {
-                    ProjectStatus.COMPLETED -> Color(0xFF065F46)
-                    ProjectStatus.PAUSED, ProjectStatus.THERMAL_PAUSED -> Color(0xFF78350F)
-                    ProjectStatus.FAILED -> Color(0xFF7F1D1D)
-                    else -> MaterialTheme.colorScheme.surfaceVariant
-                }
-                Surface(color = badgeColor, shape = RoundedCornerShape(8.dp)) {
-                    Text(
-                        if (isRunningNow) "Running" else project.status.label,
-                        fontSize = 11.sp,
-                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            if (progress > 0f && project.status != ProjectStatus.COMPLETED) {
-                LinearProgressIndicator(progress = { progress }, modifier = Modifier.fillMaxWidth())
-                Text(
-                    "Progress ${(progress * 100).toInt()}% • Kept ${project.acceptedCount} • Auto-discarded ${project.discardedCount}",
-                    fontSize = 11.sp,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                )
-            } else if (project.status == ProjectStatus.COMPLETED) {
-                Text(
-                    "Stacked ${project.acceptedCount}/${project.totalLightFrames} frames" +
-                        (if (project.discardedCount > 0) " (${project.discardedCount} blurry/trailed auto-discarded)" else ""),
-                    fontSize = 12.sp,
-                    color = MaterialTheme.colorScheme.tertiary
+        Column {
+            cover?.let {
+                Image(
+                    it.asImageBitmap(),
+                    contentDescription = null,
+                    contentScale = ContentScale.Crop,
+                    modifier = Modifier.fillMaxWidth().aspectRatio(2.1f).background(Color.Black)
                 )
             }
-
-            project.lastError?.let {
-                Text("Error: $it", fontSize = 12.sp, color = MaterialTheme.colorScheme.error)
-            }
-
-            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (project.status == ProjectStatus.COMPLETED) {
-                    Button(onClick = onOpenEditor, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Default.Tune, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Dark Sky Studio")
-                    }
-                } else if (isRunningNow) {
-                    FilledTonalButton(onClick = onPause, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Default.Pause, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text("Pause")
-                    }
-                } else {
-                    Button(onClick = onStartOrResume, modifier = Modifier.weight(1f)) {
-                        Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
-                        Spacer(Modifier.width(6.dp))
-                        Text(if (project.status == ProjectStatus.PAUSED) "Resume" else "Start Stack")
+            Row(Modifier.padding(start = 16.dp, top = 12.dp, bottom = 12.dp, end = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                    Text(project.name, style = MaterialTheme.typography.titleMedium, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        when (project.status) {
+                            ProjectStatus.COMPLETED -> "${project.acceptedCount} of ${project.totalLightFrames} frames, ${project.mode.label.lowercase()}"
+                            ProjectStatus.DRAFT -> "${project.totalLightFrames} frames, ready to stack"
+                            ProjectStatus.FAILED -> project.lastError ?: "Stopped"
+                            else -> "Paused at ${(project.overallProgress() * 100).toInt()}%"
+                        },
+                        style = MaterialTheme.typography.bodySmall,
+                        color = if (project.status == ProjectStatus.FAILED) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    if (finished && project.lastError != null) {
+                        Text(project.lastError, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                     }
                 }
-
-                if (project.lightFrames.any { it.analyzed }) {
-                    OutlinedButton(onClick = onInspectFrames) {
-                        Icon(Icons.Default.Checklist, contentDescription = "Inspect Frame Quality", modifier = Modifier.size(18.dp))
+                if (!finished) {
+                    TextButton(onClick = onStart) {
+                        Text(if (project.hasProgress) "Resume" else if (project.status == ProjectStatus.FAILED) "Try again" else "Start")
                     }
                 }
-                IconButton(onClick = { confirmDelete = true }) {
-                    Icon(Icons.Default.DeleteOutline, contentDescription = "Delete Project")
+                Box {
+                    IconButton(onClick = { menuOpen = true }) { Icon(Icons.Default.MoreVert, contentDescription = "More for ${project.name}") }
+                    DropdownMenu(expanded = menuOpen, onDismissRequest = { menuOpen = false }) {
+                        if (project.lightFrames.any { it.analyzed }) {
+                            DropdownMenuItem(text = { Text("Review frames") }, onClick = { menuOpen = false; onOpenFrames() })
+                        }
+                        if (finished) DropdownMenuItem(text = { Text("Stack again") }, onClick = { menuOpen = false; confirmRestack = true })
+                        DropdownMenuItem(text = { Text("Delete") }, onClick = { menuOpen = false; confirmDelete = true })
+                    }
                 }
             }
         }
     }
 
+    if (confirmRestack) {
+        AlertDialog(
+            onDismissRequest = { confirmRestack = false },
+            title = { Text("Stack ${project.name} again?") },
+            text = { Text("The current result stays until the new one is ready, then it is replaced. Your edits are re-tuned to the new stack.") },
+            confirmButton = { TextButton(onClick = { confirmRestack = false; onRestack() }) { Text("Stack again") } },
+            dismissButton = { TextButton(onClick = { confirmRestack = false }) { Text("Cancel") } }
+        )
+    }
     if (confirmDelete) {
         AlertDialog(
             onDismissRequest = { confirmDelete = false },
-            title = { Text("Delete '${project.name}'?") },
-            text = { Text("This deletes the project checkpoints and stacked output. Your original RAW photos are never touched.") },
-            confirmButton = {
-                TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Delete") }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }) { Text("Cancel") }
-            }
+            title = { Text("Delete ${project.name}?") },
+            text = { Text("The stack and its edits are deleted. Your original photos and anything you exported are not touched.") },
+            confirmButton = { TextButton(onClick = { confirmDelete = false; onDelete() }) { Text("Delete", color = MaterialTheme.colorScheme.error) } },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } }
         )
     }
 }

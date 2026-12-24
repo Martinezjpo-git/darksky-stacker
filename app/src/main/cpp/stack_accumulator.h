@@ -6,71 +6,88 @@
 
 namespace darksky {
 
-// High-speed in-RAM streaming accumulator with periodic & pause-triggered disk checkpoints,
-// Adreno 750 Vulkan Compute GPU acceleration, and 6-core ARM64 NEON CPU fallback.
-class DiskCheckpointAccumulator {
+// Streams frames into RAM accumulators. Pass 1 gathers count, sum and sum of squares per pixel; the
+// optional pass 2 re-reads the frames and keeps only samples consistent with the others at that pixel.
+class StackAccumulator {
 public:
-    bool initOrResume(
-        const std::string& workDir,
-        int width,
-        int height,
-        StackMode mode,
-        bool useSigmaClip,
-        bool resumeExisting
-    );
+    // Allocates a fresh stack, or with resume=true restores the newest checkpoint in workDir.
+    bool initOrResume(const std::string& workDir, int width, int height, StackMode mode, bool useSigmaClip, bool resume);
 
-    bool accumulateDarkFrame(const ImageF32& darkFrame);
-    bool finalizeMasterDark(int darkCount);
-    bool loadMasterDarkIfPresent();
+    // grid: 0 = ground .. 255 = sky. Upsampled to the frame, feathered, and saved for the editor.
+    bool setSkyMask(const MaskMap& grid, float featherPx);
+    const MaskMap& maskGrid() const { return mMaskGrid; }
 
-    bool setSkyMask(const std::vector<float>& mask01, int maskW, int maskH, float featherRadiusPx);
+    // Master dark: accumulate in RAM, average, then subtract from every light as it is decoded.
+    bool accumulateDark(const Frame& dark);
+    bool finalizeMasterDark();
+    void applyDark(Frame& frame) const; // thread-safe
 
-    // Pass 1: warp & accumulate directly in RAM (GPU Vulkan -> 6-core NEON CPU fallback)
-    bool accumulateFramePass1(const ImageF32& frame, const Homography& targetToRef);
+    // Sky level of the reference frame, used as the zero point of the sums and to even out
+    // brightness drift between frames.
+    void setReferenceSky(const float sky[3]);
 
-    // Prepare Pass 2 (computes mean & stdDev from Pass 1, allocates Pass 2 accumulators)
-    bool beginSigmaPass2();
+    // targetToRef from alignStars; frameSky is the frame's own sky level (nullptr = no levelling).
+    bool accumulatePass1(const Frame& frame, const Homography& targetToRef, const float* frameSky);
+    bool beginPass2();
+    bool accumulatePass2(const Frame& frame, const Homography& targetToRef, const float* frameSky, float kappa);
+    bool inPass2() const { return mPass2; }
 
-    // Pass 2: sigma-clipping warp & accumulate in RAM (GPU Vulkan -> 6-core NEON CPU fallback)
-    bool accumulateFramePass2(const ImageF32& frame, const Homography& targetToRef, float sigmaKappa);
+    // Writes all state plus the caller's own state string as one file that replaces the previous
+    // checkpoint atomically, so the pixels and the list of finished frames can never disagree.
+    bool writeCheckpoint(const std::string& state);
+    static std::string readCheckpointState(const std::string& workDir);
+    static void deleteCheckpoints(const std::string& workDir);
 
-    // Flush active in-RAM buffers to disk checkpoint files (called every N frames & on Pause/Thermal Pause)
-    bool flushCheckpoint(bool inPass2);
+    // Resolves sky and ground into workDir/stacked_linear.bin (int32 w, h, then float RGB).
+    bool finalizeToFile() const;
 
-    // Finalize stacked linear float32 image and save workDir/stacked_linear.bin
-    bool finalizeToLinearImage(bool usedSigmaPass2, ImageF32& outLinear);
+    // Downsampled, auto-stretched view of the stack so far.
+    bool renderLive(int maxDim, std::vector<uint32_t>& argb, int& outW, int& outH) const;
 
     int width() const { return mWidth; }
     int height() const { return mHeight; }
-    const std::vector<float>& skyMask() const { return mSkyMask; }
 
 private:
-    bool writeFloatFile(const std::string& path, const std::vector<float>& data);
-    bool readFloatFile(const std::string& path, std::vector<float>& data, size_t expectedCount);
-    void subtractDarkInPlace(ImageF32& frame) const;
+    void resolveRow(int y, float* rgb) const;
+    void buildMaskPixels();
+    bool loadPass(const std::string& path, bool pass2);
+
+    template <typename Kernel>
+    void warpRows(const Frame& frame, const Homography& refToTarget, const float* frameSky, bool gateBySourceMask, const Kernel& kernel);
 
     std::string mWorkDir;
     int mWidth = 0;
     int mHeight = 0;
     StackMode mMode = StackMode::FREEZE_GROUND;
     bool mUseSigmaClip = true;
-    bool mDirtyPass1 = false;
-    bool mDirtyPass2 = false;
+    bool mPass2 = false;
+    float mPivot[3] = {0, 0, 0};
+    float mVarFloor = 0.0f;
 
-    // Persistent in-RAM buffers (eliminates 1.8-3.7 GB/frame flash I/O thrashing!)
-    std::vector<float> mSkySum;
-    std::vector<float> mSkySq;
-    std::vector<float> mSkyW;
-    std::vector<float> mGndSum;
-    std::vector<float> mGndW;
+    // Pass 1. In pass 2 the first two are converted in place to mean and variance.
+    Buffer<float> mSum;
+    Buffer<float> mSq;
+    Buffer<uint16_t> mCount;
+    // Foreground, unaligned
+    Buffer<float> mGroundSum;
+    Buffer<uint16_t> mGroundCount;
+    // Pass 2
+    Buffer<float> mKeptSum;
+    Buffer<uint16_t> mKeptCount;
 
-    std::vector<float> mP1Mean;
-    std::vector<float> mP1Std;
-    std::vector<float> mP2Sum;
-    std::vector<float> mP2W;
-
-    std::vector<float> mSkyMask;    // size = W*H (1 = sky, 0 = ground)
-    std::vector<float> mMasterDark; // optional, size = W*H*3
+    MaskMap mMaskGrid;        // feathered, coarse
+    Buffer<uint8_t> mMask;    // feathered, one byte per pixel
+    std::vector<uint8_t> mMaskTiles; // per 16x16 tile: 0 = all ground, 1 = mixed, 2 = all sky
+    int mTilesX = 0;
+    Buffer<float> mDarkSum;
+    int mDarkFrames = 0;
+    Buffer<uint16_t> mMasterDark;
+    std::vector<float> mKappaSq; // squared rejection threshold by sample count
+    float mKappaFor = -1.0f;
 };
+
+// Decoded-frame cache on disk: pass 2 can read frames back instead of decoding the RAW files again.
+bool saveFrameCache(const std::string& path, const Frame& frame, const float sky[3]);
+bool loadFrameCache(const std::string& path, Frame& frame, float sky[3]);
 
 } // namespace darksky

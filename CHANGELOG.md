@@ -2,6 +2,49 @@
 
 All notable changes to **DarkSky Stacker** are documented in this file.
 
+## [1.2.0] - 2026-12-24
+
+Timings are from a 2-core x86 machine with 12 synthetic 42 MP uncompressed DNG frames, 9 of them stacked, with pass 2. They have not been measured on a phone.
+
+### Fixed
+- Good frames were rejected as blurry or trailed, and alignment could be off by tens of pixels, when the sky had a brightness gradient. Star detection now models the local sky and measures each star at full resolution.
+- Satellites were never removed from stacks of up to 7 frames at the default setting.
+- Sigma clipping hollowed out the cores of stars that were slightly misaligned.
+- "Milky Way + Landscape" did not freeze the ground unless a mask had been painted. The horizon is now found automatically.
+- Hills smeared into the sky along the horizon.
+- "Export JPEG" saved the 1100 px preview. It now saves the full-size picture.
+- Exports did not match the preview, because blur sizes were in preview pixels.
+- A race in the thread pool could crash the app at random.
+- Starting a second stack while one was running mixed the two together. Stacks now run one at a time.
+- Checkpoints could be damaged or disagree with the frame list if the app was killed. They are now one file, replaced atomically.
+- Frames with automatic white balance were stacked with different colours, and the white level followed each frame's brightest pixel.
+- Folders with RAW and JPEG copies of each shot had both stacked.
+- The system Back button closed the app from every screen.
+- The sky map used magnetic north, showed positions badly near the zenith, and had stars swapped in Scorpius and Sagittarius. The Moon could be up to 2.3 degrees out.
+- Android 15 stops this kind of background service after six hours. The stack now pauses and saves first.
+
+### Faster
+- Stack of 12 frames: 52 s to 9 s at 42 MP, 14 s to 3.2 s at 10 MP. Peak memory at 42 MP: 4.8 GB to 2.3 GB.
+- Moving an editor dial: 1.1 s to between 0.03 and 0.2 s, on a preview with twice the pixels.
+- Full-size export at 42 MP: 60 s to 3.5 s.
+- New multi-threaded path for Bayer RAW files that skips LibRaw's processing. Its binned output matches LibRaw's to 0.002% on average.
+- Decoded frames are kept on disk (up to 12 GB, a quarter of free space) so pass 2 does not decode again.
+- Picking a folder takes one query instead of three per file.
+
+### Added
+- Tonight tab, full-resolution zoom in the editor, undo and redo, foreground brightness, share, live view while stacking, sharpness chart, frame thumbnails, automatic base frame, and "Stack again" after changing which frames to keep.
+- Time slider and lens-matched camera overlay in the sky map.
+- Tests for the C++ engine, and a GitHub Actions build.
+
+### Removed
+- The Vulkan path. At 42 MP it copied about 2.9 GB to and from GPU buffers for every frame, and allocated them anew each time, to speed up a step that now takes about 0.2 s on two CPU cores. Decoding is what takes the time.
+
+### Upgrading
+- Finished stacks open as before, and are re-tuned the first time you open them in the editor.
+- A stack paused in 1.1 starts again from the beginning.
+
+---
+
 ## [1.1.0] - 2026-12-18
 ### Performance & Hardware Acceleration (Snapdragon 8 Gen 3 / Adreno 750)
 - **Adreno 750 Vulkan Compute GPU Backend:** Added compiled SPIR-V compute shaders (`warp_accum_pass1.comp`, `warp_accum_pass2.comp`) for GPU-accelerated projective homography warping, bilinear sampling, and 2-pass sigma-clipping on unified LPDDR5X memory, with automatic CPU fallback.

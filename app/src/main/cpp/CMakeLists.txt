@@ -91,37 +91,36 @@ set(LIBRAW_SOURCES
 
 add_library(libraw_static STATIC ${LIBRAW_SOURCES})
 target_include_directories(libraw_static PUBLIC ${LIBRAW_DIR})
-# Thread-safe LibRaw build (-pthread, no LIBRAW_NOTHREADS) for pipelined concurrent RAW decoding
+# Thread-safe build (no LIBRAW_NOTHREADS): several frames are decoded at once
 target_compile_options(libraw_static PRIVATE -O3 -pthread -w)
 
-# --- DarkSky Native Engine (Multi-Core ARM64 NEON + Adreno 750 Vulkan Compute) ---
+# --- DarkSky native engine ---
 add_library(darksky_engine SHARED
-    raw_decoder.cpp
-    star_align.cpp
-    stack_accumulator.cpp
-    vulkan_compute.cpp
     astro_editor.cpp
+    block_pool.cpp
     jni_bridge.cpp
+    raw_decoder.cpp
+    stack_accumulator.cpp
+    star_align.cpp
 )
 
 target_include_directories(darksky_engine PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 
-set(ENGINE_FLAGS -O3 -ffast-math -funroll-loops -pthread -Wall -Wextra -Wno-unused-parameter)
-if(ANDROID_ABI STREQUAL "arm64-v8a")
-    # Snapdragon 8 Gen 3 (ARMv9 / Cortex-X4 + A720): enable NEON + FP16 + dotprod vectorization
-    list(APPEND ENGINE_FLAGS -march=armv8.2-a+fp16+dotprod)
-endif()
-target_compile_options(darksky_engine PRIVATE ${ENGINE_FLAGS})
+# The vector code needs only baseline NEON, so one binary runs on every arm64 phone.
+target_compile_options(darksky_engine PRIVATE
+    -O3 -ffast-math -pthread -fvisibility=hidden
+    -Wall -Wextra -Wno-unused-parameter
+)
+# Devices with 16 KB memory pages (Android 15 and later) refuse libraries aligned to 4 KB.
+target_link_options(darksky_engine PRIVATE -Wl,-z,max-page-size=16384 -Wl,--gc-sections)
 
 find_library(log-lib log)
 find_library(jnigraphics-lib jnigraphics)
-find_library(vulkan-lib vulkan)
 
 target_link_libraries(darksky_engine
     libraw_static
     ${log-lib}
     ${jnigraphics-lib}
-    ${vulkan-lib}
     z
     m
 )

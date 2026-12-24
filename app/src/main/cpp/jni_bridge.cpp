@@ -8,446 +8,504 @@
 #include "raw_decoder.h"
 #include "stack_accumulator.h"
 #include "star_align.h"
-#include "vulkan_compute.h"
 
+#include <algorithm>
+#include <cmath>
 #include <memory>
 #include <mutex>
 #include <string>
 #include <vector>
 
 #define LOG_TAG "DarkSkyNative"
-#define LOGI(...) __android_log_print(ANDROID_LOG_INFO, LOG_TAG, __VA_ARGS__)
 #define LOGE(...) __android_log_print(ANDROID_LOG_ERROR, LOG_TAG, __VA_ARGS__)
+#define JNI_FN(name) Java_com_darksky_stacker_nativeengine_NativeStackerEngine_##name
 
 using namespace darksky;
 
 namespace {
 
-struct EngineSession {
-    DiskCheckpointAccumulator accum;
+// The stack in progress. Its calibration (white balance, mask, master dark) is fixed before the first
+// light is decoded; from then on decoders read it without locking while frames are being stacked, so
+// decoding and stacking overlap. A decoder that outlives its session keeps it alive through the
+// shared_ptr. The editor has separate state, so opening a finished stack never disturbs a running one.
+struct StackSession {
+    StackAccumulator accum;
     std::vector<Star> refStars;
-    ImageF32 previewLinear;
-    std::string workDir;
+    int refStarCount = 0;
+    WhiteBalance wb;
 };
+std::mutex gStackMutex;
+std::shared_ptr<StackSession> gStack;
 
-std::mutex gSessionMutex;
-std::unique_ptr<EngineSession> gSession;
+std::shared_ptr<StackSession> currentSession() {
+    std::lock_guard<std::mutex> lock(gStackMutex);
+    return gStack;
+}
 
-std::string jstrToStd(JNIEnv* env, jstring s) {
+std::mutex gEditorMutex;
+AstroEditor gEditor;
+
+// A decoded frame owned by Kotlin through an opaque handle between decode and stack.
+struct DecodedFrame {
+    Frame frame;
+    std::vector<Star> stars;
+    FrameQuality quality;
+    WhiteBalance wb;
+};
+DecodedFrame* asFrame(jlong h) { return reinterpret_cast<DecodedFrame*>(static_cast<intptr_t>(h)); }
+
+std::string toStd(JNIEnv* env, jstring s) {
     if (!s) return "";
-    const char* chars = env->GetStringUTFChars(s, nullptr);
-    std::string out(chars ? chars : "");
-    env->ReleaseStringUTFChars(s, chars);
+    const char* c = env->GetStringUTFChars(s, nullptr);
+    std::string out(c ? c : "");
+    if (c) env->ReleaseStringUTFChars(s, c);
     return out;
 }
 
-EditParams unpackEditParams(const float* arr, int len) {
+// Runs fn, turning C++ exceptions (out of memory above all) into a Java exception instead of an abort.
+template <typename R, typename Fn>
+R guarded(JNIEnv* env, R fallback, Fn&& fn) {
+    try {
+        return fn();
+    } catch (const std::bad_alloc&) {
+        BlockPool::trim();
+        if (jclass c = env->FindClass("java/lang/OutOfMemoryError")) env->ThrowNew(c, "Not enough memory for this resolution. Try 10 MP mode.");
+    } catch (const std::exception& e) {
+        LOGE("native error: %s", e.what());
+        if (jclass c = env->FindClass("java/lang/IllegalStateException")) env->ThrowNew(c, e.what());
+    }
+    return fallback;
+}
+
+constexpr int kEditParams = 23;
+
+EditParams unpackParams(JNIEnv* env, jfloatArray arr) {
     EditParams p;
-    if (!arr || len < 22) return p;
-    p.exposure          = arr[0];
-    p.blackPoint        = arr[1];
-    p.asinhStretch      = arr[2];
-    p.midtoneGamma      = arr[3];
-    p.highlightProtect  = arr[4];
-    p.contrast          = arr[5];
-    p.lightPollution    = arr[6];
-    p.lpGridSmoothness  = arr[7];
-    p.nebulaHazeBoost   = arr[8];
-    p.deconvStrength    = arr[9];
-    p.deconvRadius      = arr[10];
-    p.deconvEllipticity = arr[11];
-    p.deconvAngleDeg    = arr[12];
-    p.deconvIterations  = static_cast<int>(arr[13]);
-    p.starReduction     = arr[14];
-    p.autoNeutralizeBg  = arr[15] > 0.5f;
-    p.temperature       = arr[16];
-    p.tint              = arr[17];
-    p.saturation        = arr[18];
-    p.scnrGreen         = arr[19];
-    p.chromaDenoise     = arr[20];
-    p.lumaDenoise       = arr[21];
+    const jsize n = arr ? env->GetArrayLength(arr) : 0;
+    if (n < 22) return p;
+    float a[kEditParams] = {};
+    env->GetFloatArrayRegion(arr, 0, std::min<jsize>(n, kEditParams), a);
+    p.exposure = a[0]; p.blackPoint = a[1]; p.asinhStretch = a[2]; p.midtoneGamma = a[3]; p.highlightProtect = a[4]; p.contrast = a[5];
+    p.lightPollution = a[6]; p.lpGridSmoothness = a[7]; p.nebulaHazeBoost = a[8];
+    p.deconvStrength = a[9]; p.deconvRadius = a[10]; p.deconvEllipticity = a[11]; p.deconvAngleDeg = a[12]; p.deconvIterations = static_cast<int>(a[13]);
+    p.starReduction = a[14]; p.autoNeutralizeBg = a[15] > 0.5f; p.temperature = a[16]; p.tint = a[17]; p.saturation = a[18];
+    p.scnrGreen = a[19]; p.chromaDenoise = a[20]; p.lumaDenoise = a[21]; p.groundLift = a[22];
     return p;
 }
 
-void packEditParams(const EditParams& p, float* out) {
-    out[0]  = p.exposure;
-    out[1]  = p.blackPoint;
-    out[2]  = p.asinhStretch;
-    out[3]  = p.midtoneGamma;
-    out[4]  = p.highlightProtect;
-    out[5]  = p.contrast;
-    out[6]  = p.lightPollution;
-    out[7]  = p.lpGridSmoothness;
-    out[8]  = p.nebulaHazeBoost;
-    out[9]  = p.deconvStrength;
-    out[10] = p.deconvRadius;
-    out[11] = p.deconvEllipticity;
-    out[12] = p.deconvAngleDeg;
-    out[13] = static_cast<float>(p.deconvIterations);
-    out[14] = p.starReduction;
-    out[15] = p.autoNeutralizeBg ? 1.0f : 0.0f;
-    out[16] = p.temperature;
-    out[17] = p.tint;
-    out[18] = p.saturation;
-    out[19] = p.scnrGreen;
-    out[20] = p.chromaDenoise;
-    out[21] = p.lumaDenoise;
+jfloatArray packParams(JNIEnv* env, const EditParams& p) {
+    const jfloat a[kEditParams] = {
+        p.exposure, p.blackPoint, p.asinhStretch, p.midtoneGamma, p.highlightProtect, p.contrast,
+        p.lightPollution, p.lpGridSmoothness, p.nebulaHazeBoost,
+        p.deconvStrength, p.deconvRadius, p.deconvEllipticity, p.deconvAngleDeg, static_cast<float>(p.deconvIterations),
+        p.starReduction, p.autoNeutralizeBg ? 1.0f : 0.0f, p.temperature, p.tint, p.saturation,
+        p.scnrGreen, p.chromaDenoise, p.lumaDenoise, p.groundLift};
+    jfloatArray out = env->NewFloatArray(kEditParams);
+    if (out) env->SetFloatArrayRegion(out, 0, kEditParams, a);
+    return out;
 }
 
-bool decodeRawOrFail(int fd, bool halfSize, ImageF32& outImg) {
-    std::string err;
-    if (!decodeRawFd(fd, halfSize, outImg, err)) {
-        LOGE("RAW FD decode failed: %s", err.c_str());
-        return false;
+QualityThresholds unpackThresholds(JNIEnv* env, jfloatArray arr) {
+    QualityThresholds t;
+    if (!arr || env->GetArrayLength(arr) < 5) return t;
+    jfloat v[5];
+    env->GetFloatArrayRegion(arr, 0, 5, v);
+    t.minStars = static_cast<int>(v[0]);
+    t.maxFwhm = v[1];
+    t.maxEccentricity = v[2];
+    t.maxSkyBackground = v[3];
+    t.starDetectSigma = v[4];
+    return t;
+}
+
+// Locks a bitmap's pixels for the lifetime of the object.
+class LockedBitmap {
+public:
+    LockedBitmap(JNIEnv* env, jobject bitmap) : mEnv(env), mBitmap(bitmap) {
+        if (!bitmap || AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return;
+        if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return;
+        void* p = nullptr;
+        if (AndroidBitmap_lockPixels(env, bitmap, &p) == ANDROID_BITMAP_RESULT_SUCCESS) pixels = static_cast<uint8_t*>(p);
     }
-    return true;
-}
+    ~LockedBitmap() { if (pixels) AndroidBitmap_unlockPixels(mEnv, mBitmap); }
+    LockedBitmap(const LockedBitmap&) = delete;
+    LockedBitmap& operator=(const LockedBitmap&) = delete;
+    AndroidBitmapInfo info{};
+    uint8_t* pixels = nullptr;
 
-bool bitmapToLinear(JNIEnv* env, jobject bitmap, ImageF32& outImg) {
-    AndroidBitmapInfo info;
-    if (AndroidBitmap_getInfo(env, bitmap, &info) != ANDROID_BITMAP_RESULT_SUCCESS) return false;
-    if (info.format != ANDROID_BITMAP_FORMAT_RGBA_8888) return false;
-    void* pixels = nullptr;
-    if (AndroidBitmap_lockPixels(env, bitmap, &pixels) != ANDROID_BITMAP_RESULT_SUCCESS) return false;
+private:
+    JNIEnv* mEnv;
+    jobject mBitmap;
+};
 
-    outImg.width = static_cast<int>(info.width);
-    outImg.height = static_cast<int>(info.height);
-    outImg.rgb.resize(static_cast<size_t>(info.width) * info.height * 3);
-
-    const uint8_t* src = reinterpret_cast<const uint8_t*>(pixels);
-    parallelForRows(static_cast<int>(info.height), [&](int y0, int y1) {
+bool bitmapToFrame(JNIEnv* env, jobject bitmap, Frame& out) {
+    LockedBitmap bmp(env, bitmap);
+    if (!bmp.pixels) return false;
+    uint16_t lut[256];
+    for (int i = 0; i < 256; ++i) {
+        const float s = i / 255.0f;
+        const float lin = s <= 0.04045f ? s / 12.92f : std::pow((s + 0.055f) / 1.055f, 2.4f);
+        lut[i] = static_cast<uint16_t>(std::min(65535.0f, lin * kLinearToCode + kCodeZero + 0.5f));
+    }
+    out.allocate(static_cast<int>(bmp.info.width), static_cast<int>(bmp.info.height));
+    parallelForRows(out.height, [&](int y0, int y1) {
         for (int y = y0; y < y1; ++y) {
-            const uint8_t* row = src + static_cast<size_t>(y) * info.stride;
-            for (uint32_t x = 0; x < info.width; ++x) {
-                size_t di = (static_cast<size_t>(y) * info.width + x) * 3;
-                auto toLin = [](uint8_t c) {
-                    float s = c / 255.0f;
-                    return (s <= 0.04045f) ? (s / 12.92f) : std::pow((s + 0.055f) / 1.055f, 2.4f);
-                };
-                outImg.rgb[di]     = toLin(row[x * 4]);
-                outImg.rgb[di + 1] = toLin(row[x * 4 + 1]);
-                outImg.rgb[di + 2] = toLin(row[x * 4 + 2]);
-            }
+            const uint8_t* s = bmp.pixels + static_cast<size_t>(y) * bmp.info.stride;
+            uint16_t* d = &out.rgb[static_cast<size_t>(y) * out.width * 3];
+            for (int x = 0; x < out.width; ++x) for (int c = 0; c < 3; ++c) d[x * 3 + c] = lut[s[x * 4 + c]];
         }
     });
-    AndroidBitmap_unlockPixels(env, bitmap);
     return true;
+}
+
+jintArray argbToJava(JNIEnv* env, const std::vector<uint32_t>& argb, int w, int h, jintArray outDims) {
+    const jint dims[2] = {w, h};
+    env->SetIntArrayRegion(outDims, 0, 2, dims);
+    jintArray res = env->NewIntArray(static_cast<jsize>(argb.size()));
+    if (res) env->SetIntArrayRegion(res, 0, static_cast<jsize>(argb.size()), reinterpret_cast<const jint*>(argb.data()));
+    return res;
 }
 
 } // namespace
 
 extern "C" {
 
-JNIEXPORT jstring JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_getHardwareSummaryNative(JNIEnv* env, jobject) {
-    auto& vk = VulkanComputeAccelerator::instance();
-    int threads = ParallelPool::instance().threadCount();
-    std::string summary = vk.isAvailable()
-        ? (std::string("Vulkan GPU (") + vk.deviceName() + ") + " + std::to_string(threads) + "-Core NEON")
-        : (std::to_string(threads) + "-Core ARM64 NEON CPU");
-    return env->NewStringUTF(summary.c_str());
+JNIEXPORT jint JNICALL JNI_FN(threadCountNative)(JNIEnv*, jobject) {
+    return ParallelPool::instance().threadCount();
 }
 
-JNIEXPORT jintArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_decodeRawPreviewFdNative(
-    JNIEnv* env, jobject, jint fd, jint maxDim, jintArray outDims
-) {
-    std::vector<uint32_t> argb;
-    int w = 0, h = 0;
-    std::string err;
-    if (!decodeRawPreviewFd(fd, maxDim, argb, w, h, err)) {
-        LOGE("Preview FD decode failed: %s", err.c_str());
-        return nullptr;
-    }
-    jint dims[2] = {w, h};
-    env->SetIntArrayRegion(outDims, 0, 2, dims);
+// --- Frames ---
 
-    jintArray res = env->NewIntArray(static_cast<jsize>(argb.size()));
-    env->SetIntArrayRegion(res, 0, static_cast<jsize>(argb.size()), reinterpret_cast<const jint*>(argb.data()));
-    return res;
-}
-
-JNIEXPORT jintArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_probeRawDimensionsFdNative(
-    JNIEnv* env, jobject, jint fd, jboolean halfSize
-) {
-    ImageF32 img;
-    if (!decodeRawOrFail(fd, halfSize == JNI_TRUE, img)) return nullptr;
-    jint dims[2] = {img.width, img.height};
-    jintArray out = env->NewIntArray(2);
-    env->SetIntArrayRegion(out, 0, 2, dims);
-    return out;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_initSessionNative(
-    JNIEnv* env, jobject,
-    jstring workDir, jint width, jint height,
-    jint stackMode, jboolean useSigmaClip, jboolean resumeExisting
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    gSession = std::make_unique<EngineSession>();
-    gSession->workDir = jstrToStd(env, workDir);
-    return gSession->accum.initOrResume(
-        gSession->workDir, width, height,
-        static_cast<StackMode>(stackMode),
-        useSigmaClip == JNI_TRUE,
-        resumeExisting == JNI_TRUE
-    ) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_setSkyMaskNative(
-    JNIEnv* env, jobject, jfloatArray mask01, jint maskW, jint maskH, jfloat featherPx
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    jsize len = env->GetArrayLength(mask01);
-    std::vector<float> m(static_cast<size_t>(len));
-    env->GetFloatArrayRegion(mask01, 0, len, m.data());
-    return gSession->accum.setSkyMask(m, maskW, maskH, featherPx) ? JNI_TRUE : JNI_FALSE;
-}
-
-// Single-pass zero-copy frame processor:
-// Decodes RAW via FD (or Bitmap), scores quality, aligns stars, and IMMEDIATELY accumulates in RAM
-// if accepted — eliminating the 2x double-decode bottleneck!
-JNIEXPORT jfloatArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_processFrameSinglePassNative(
-    JNIEnv* env, jobject,
-    jint rawFdOrNeg1,
-    jobject bitmapOrNull,
-    jboolean halfSize,
-    jboolean isReference,
-    jboolean autoDiscard,
-    jint overrideMode,       // -1 = auto, 0 = force discard, 1 = force keep
-    jboolean isPass2,
-    jint alignModel,
-    jfloat sigmaKappa,
-    jfloatArray thresholds5,
-    jdoubleArray inOutHomography9
-) {
-    // Decode OUTSIDE the session lock so future pipelined decode can overlap cleanly
-    ImageF32 img;
-    bool decoded = false;
-    if (rawFdOrNeg1 >= 0) {
-        decoded = decodeRawOrFail(rawFdOrNeg1, halfSize == JNI_TRUE, img);
-    } else if (bitmapOrNull != nullptr) {
-        decoded = bitmapToLinear(env, bitmapOrNull, img);
-    }
-
-    jfloat metrics[8] = {0, 0, 0, 0, 0, static_cast<float>(RejectReason::DECODE_ERROR), 0, 0};
-    if (!decoded) {
-        jfloatArray out = env->NewFloatArray(8);
-        env->SetFloatArrayRegion(out, 0, 8, metrics);
-        return out;
-    }
-
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return nullptr;
-
-    if (gSession->accum.width() == 0) {
-        gSession->accum.initOrResume(gSession->workDir, img.width, img.height, StackMode::FREEZE_GROUND, true, false);
-    }
-
-    Homography H = Homography::identity();
-    if (isPass2 == JNI_TRUE && inOutHomography9 != nullptr) {
-        env->GetDoubleArrayRegion(inOutHomography9, 0, 9, H.m);
-        H.valid = true;
-        bool ok = gSession->accum.accumulateFramePass2(img, H, sigmaKappa);
-        metrics[5] = ok ? static_cast<float>(RejectReason::OK) : static_cast<float>(RejectReason::DECODE_ERROR);
-        metrics[7] = ok ? 1.0f : 0.0f;
-        jfloatArray out = env->NewFloatArray(8);
-        env->SetFloatArrayRegion(out, 0, 8, metrics);
-        return out;
-    }
-
-    QualityThresholds qt;
-    if (thresholds5 != nullptr && env->GetArrayLength(thresholds5) >= 5) {
-        jfloat t[5];
-        env->GetFloatArrayRegion(thresholds5, 0, 5, t);
-        qt.minStars = static_cast<int>(t[0]);
-        qt.maxFwhm = t[1];
-        qt.maxEccentricity = t[2];
-        qt.maxSkyBackground = t[3];
-        qt.starDetectSigma = t[4];
-    }
-
-    std::vector<Star> stars;
-    FrameQuality q;
-    const auto& mask = gSession->accum.skyMask();
-    detectStarsAndQuality(img, mask.empty() ? nullptr : &mask, qt, stars, q);
-
-    if (isReference == JNI_TRUE) {
-        gSession->refStars = stars;
-        H = Homography::identity();
-        H.inliers = static_cast<int>(stars.size());
-        q.rejectReason = RejectReason::OK;
-    } else if (!gSession->refStars.empty()) {
-        H = alignStars(gSession->refStars, stars, static_cast<AlignmentModel>(alignModel));
-        if (!H.valid) {
-            q.rejectReason = RejectReason::ALIGN_FAILED;
+// Decodes one light or dark frame (RAW from fd, or an already decoded bitmap when fd < 0), applies the
+// session's white balance and master dark, and measures its stars. Returns a handle, or 0 on failure.
+// Safe to call from several threads at once.
+JNIEXPORT jlong JNICALL JNI_FN(decodeFrameNative)(JNIEnv* env, jobject, jint fd, jobject bitmap, jboolean halfSize, jboolean isDark, jfloatArray thresholds) {
+    return guarded<jlong>(env, 0, [&]() -> jlong {
+        auto d = std::make_unique<DecodedFrame>();
+        const std::shared_ptr<StackSession> session = currentSession();
+        if (fd >= 0) {
+            DecodeOptions opt;
+            opt.halfSize = halfSize == JNI_TRUE;
+            if (session) opt.lockWb = session->wb;
+            std::string err;
+            if (!decodeRawFd(fd, opt, d->frame, d->wb, err)) {
+                LOGE("decode failed: %s", err.c_str());
+                return 0;
+            }
+        } else if (!bitmapToFrame(env, bitmap, d->frame)) {
+            return 0;
         }
-    }
+        if (!isDark) {
+            if (session) session->accum.applyDark(d->frame);
+            const MaskMap* mask = session ? &session->accum.maskGrid() : nullptr;
+            detectStarsAndQuality(d->frame, mask, unpackThresholds(env, thresholds), d->stars, d->quality);
+        }
+        return static_cast<jlong>(reinterpret_cast<intptr_t>(d.release()));
+    });
+}
 
-    if (inOutHomography9 != nullptr) {
-        env->SetDoubleArrayRegion(inOutHomography9, 0, 9, H.m);
-    }
+JNIEXPORT void JNICALL JNI_FN(freeFrameNative)(JNIEnv*, jobject, jlong handle) {
+    delete asFrame(handle);
+}
 
-    bool accepted = false;
-    if (overrideMode == 1) {
-        accepted = H.valid;
-    } else if (overrideMode == 0) {
-        accepted = false;
-    } else if (autoDiscard == JNI_TRUE) {
-        accepted = H.valid && (q.rejectReason == RejectReason::OK);
-    } else {
-        accepted = H.valid;
-    }
-
-    if (accepted) {
-        gSession->accum.accumulateFramePass1(img, H);
-    }
-
-    metrics[0] = static_cast<float>(q.starCount);
-    metrics[1] = q.medianFwhm;
-    metrics[2] = q.medianEccentricity;
-    metrics[3] = q.skyBackground;
-    metrics[4] = q.qualityScore;
-    metrics[5] = static_cast<float>(q.rejectReason);
-    metrics[6] = static_cast<float>(H.inliers);
-    metrics[7] = accepted ? 1.0f : 0.0f;
-
-    jfloatArray out = env->NewFloatArray(8);
-    env->SetFloatArrayRegion(out, 0, 8, metrics);
+JNIEXPORT jintArray JNICALL JNI_FN(frameSizeNative)(JNIEnv* env, jobject, jlong handle) {
+    const jint dims[2] = {asFrame(handle)->frame.width, asFrame(handle)->frame.height};
+    jintArray out = env->NewIntArray(2);
+    if (out) env->SetIntArrayRegion(out, 0, 2, dims);
     return out;
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_flushCheckpointNative(
-    JNIEnv*, jobject, jboolean inPass2
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    return gSession->accum.flushCheckpoint(inPass2 == JNI_TRUE) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_accumulateDarkFrameFdNative(
-    JNIEnv* env, jobject, jint rawFdOrNeg1, jobject bitmapOrNull, jboolean halfSize
-) {
-    ImageF32 img;
-    bool ok = (rawFdOrNeg1 >= 0)
-        ? decodeRawOrFail(rawFdOrNeg1, halfSize == JNI_TRUE, img)
-        : (bitmapOrNull != nullptr && bitmapToLinear(env, bitmapOrNull, img));
-    if (!ok) return JNI_FALSE;
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    return gSession->accum.accumulateDarkFrame(img) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_finalizeMasterDarkNative(
-    JNIEnv*, jobject, jint darkCount
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    return gSession->accum.finalizeMasterDark(darkCount) ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_beginSigmaPass2Native(JNIEnv*, jobject) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    return gSession->accum.beginSigmaPass2() ? JNI_TRUE : JNI_FALSE;
-}
-
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_finalizeStackNative(
-    JNIEnv*, jobject, jboolean usedSigmaPass2
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) return JNI_FALSE;
-    ImageF32 linear;
-    if (!gSession->accum.finalizeToLinearImage(usedSigmaPass2 == JNI_TRUE, linear)) {
-        return JNI_FALSE;
-    }
-    downscaleLinearImage(linear, 1280, gSession->previewLinear);
-    return JNI_TRUE;
-}
-
-JNIEXPORT jfloatArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_loadEditorProjectNative(
-    JNIEnv* env, jobject, jstring workDir, jint previewMaxDim
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession) gSession = std::make_unique<EngineSession>();
-    gSession->workDir = jstrToStd(env, workDir);
-
-    ImageF32 fullLin;
-    if (!loadLinearImage(gSession->workDir + "/stacked_linear.bin", fullLin)) {
-        return nullptr;
-    }
-    downscaleLinearImage(fullLin, previewMaxDim, gSession->previewLinear);
-
-    EditParams autoP = computeAutoEditParams(gSession->previewLinear, nullptr);
-    jfloat packed[22];
-    packEditParams(autoP, packed);
-    jfloatArray out = env->NewFloatArray(22);
-    env->SetFloatArrayRegion(out, 0, 22, packed);
+// [score, starCount, fwhm, eccentricity, skyBackground, rejectReason]
+JNIEXPORT jfloatArray JNICALL JNI_FN(frameQualityNative)(JNIEnv* env, jobject, jlong handle) {
+    const FrameQuality& q = asFrame(handle)->quality;
+    const jfloat v[6] = {q.qualityScore, static_cast<float>(q.starCount), q.medianFwhm, q.medianEccentricity, q.skyBackground, static_cast<float>(q.rejectReason)};
+    jfloatArray out = env->NewFloatArray(6);
+    if (out) env->SetFloatArrayRegion(out, 0, 6, v);
     return out;
 }
 
-JNIEXPORT jintArray JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_renderEditorPreviewNative(
-    JNIEnv* env, jobject, jfloatArray editParams22, jintArray outDims, jintArray outHist1024
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    if (!gSession || gSession->previewLinear.empty()) return nullptr;
-
-    jsize len = env->GetArrayLength(editParams22);
-    std::vector<float> arr(static_cast<size_t>(len));
-    env->GetFloatArrayRegion(editParams22, 0, len, arr.data());
-    EditParams params = unpackEditParams(arr.data(), len);
-
-    ImageF32 display;
-    applyAstroEditPipeline(gSession->previewLinear, nullptr, params, display);
-
-    std::vector<uint32_t> argb;
-    displayRgbToArgb8888(display, argb);
-
-    if (outHist1024 != nullptr && env->GetArrayLength(outHist1024) >= 1024) {
-        std::vector<int32_t> hist;
-        computeHistogram(display, hist);
-        env->SetIntArrayRegion(outHist1024, 0, 1024, hist.data());
-    }
-
-    jint dims[2] = {display.width, display.height};
-    env->SetIntArrayRegion(outDims, 0, 2, dims);
-
-    jintArray out = env->NewIntArray(static_cast<jsize>(argb.size()));
-    env->SetIntArrayRegion(out, 0, static_cast<jsize>(argb.size()), reinterpret_cast<const jint*>(argb.data()));
-    return out;
+JNIEXPORT jintArray JNICALL JNI_FN(framePreviewNative)(JNIEnv* env, jobject, jlong handle, jint maxDim, jintArray outDims) {
+    return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
+        std::vector<uint32_t> argb;
+        int w = 0, h = 0;
+        renderFramePreview(asFrame(handle)->frame, maxDim, argb, w, h);
+        return argbToJava(env, argb, w, h, outDims);
+    });
 }
 
-JNIEXPORT jboolean JNICALL
-Java_com_darksky_stacker_nativeengine_NativeStackerEngine_exportFullResTiffNative(
-    JNIEnv* env, jobject, jstring workDir, jfloatArray editParams22, jstring outTiffPath
-) {
-    std::lock_guard<std::mutex> lock(gSessionMutex);
-    std::string dir = jstrToStd(env, workDir);
-    std::string outPath = jstrToStd(env, outTiffPath);
+JNIEXPORT jbyteArray JNICALL JNI_FN(rawThumbnailNative)(JNIEnv* env, jobject, jint fd) {
+    return guarded<jbyteArray>(env, nullptr, [&]() -> jbyteArray {
+        std::vector<uint8_t> jpeg;
+        if (!extractThumbnailFd(fd, jpeg)) return nullptr;
+        jbyteArray out = env->NewByteArray(static_cast<jsize>(jpeg.size()));
+        if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(jpeg.size()), reinterpret_cast<const jbyte*>(jpeg.data()));
+        return out;
+    });
+}
 
-    ImageF32 fullLin;
-    if (!loadLinearImage(dir + "/stacked_linear.bin", fullLin)) return JNI_FALSE;
+// Horizon from a decoded frame: a w x h grid of 0..1 (1 = sky), or null when the frame is all sky.
+JNIEXPORT jfloatArray JNICALL JNI_FN(detectSkyMaskNative)(JNIEnv* env, jobject, jlong handle, jint gridLongEdge, jintArray outDims) {
+    return guarded<jfloatArray>(env, nullptr, [&]() -> jfloatArray {
+        MaskMap m;
+        if (!detectSkyMask(asFrame(handle)->frame, gridLongEdge, m)) return nullptr;
+        std::vector<float> f(m.v.size());
+        for (size_t i = 0; i < f.size(); ++i) f[i] = m.v[i] * (1.0f / 255.0f);
+        const jint dims[2] = {m.width, m.height};
+        env->SetIntArrayRegion(outDims, 0, 2, dims);
+        jfloatArray out = env->NewFloatArray(static_cast<jsize>(f.size()));
+        if (out) env->SetFloatArrayRegion(out, 0, static_cast<jsize>(f.size()), f.data());
+        return out;
+    });
+}
 
-    jsize len = env->GetArrayLength(editParams22);
-    std::vector<float> arr(static_cast<size_t>(len));
-    env->GetFloatArrayRegion(editParams22, 0, len, arr.data());
-    EditParams params = unpackEditParams(arr.data(), len);
+// --- Stacking session ---
 
-    ImageF32 display;
-    applyAstroEditPipeline(fullLin, nullptr, params, display);
-    return writeTiff16(outPath, display) ? JNI_TRUE : JNI_FALSE;
+JNIEXPORT jboolean JNICALL JNI_FN(initSessionNative)(JNIEnv* env, jobject, jstring workDir, jlong reference, jint stackMode, jboolean useSigmaClip, jboolean resume) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        const DecodedFrame* ref = asFrame(reference);
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        gStack.reset();
+        BlockPool::trim();
+        auto s = std::make_shared<StackSession>();
+        if (!s->accum.initOrResume(toStd(env, workDir), ref->frame.width, ref->frame.height, static_cast<StackMode>(stackMode), useSigmaClip == JNI_TRUE, resume == JNI_TRUE)) return JNI_FALSE;
+        s->wb = ref->wb;
+        gStack = std::move(s);
+        return JNI_TRUE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(setSkyMaskNative)(JNIEnv* env, jobject, jfloatArray mask01, jint w, jint h, jfloat featherPx) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        const jsize n = env->GetArrayLength(mask01);
+        if (w <= 0 || h <= 0 || n < w * h) return JNI_FALSE;
+        std::vector<float> f(n);
+        env->GetFloatArrayRegion(mask01, 0, n, f.data());
+        MaskMap m;
+        m.width = w;
+        m.height = h;
+        m.v.resize(static_cast<size_t>(w) * h);
+        for (size_t i = 0; i < m.v.size(); ++i) m.v[i] = static_cast<uint8_t>(std::min(1.0f, std::max(0.0f, f[i])) * 255.0f + 0.5f);
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.setSkyMask(m, featherPx) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+// Declares the frame all others align to. Re-measures it, because the mask and master dark may have
+// arrived after it was decoded.
+JNIEXPORT void JNICALL JNI_FN(setReferenceNative)(JNIEnv* env, jobject, jlong handle, jfloatArray thresholds, jboolean freshStack) {
+    guarded<int>(env, 0, [&]() -> int {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        if (!gStack) return 0;
+        DecodedFrame* d = asFrame(handle);
+        gStack->accum.applyDark(d->frame);
+        detectStarsAndQuality(d->frame, &gStack->accum.maskGrid(), unpackThresholds(env, thresholds), d->stars, d->quality);
+        gStack->refStars = d->stars;
+        gStack->refStarCount = d->quality.starCount;
+        if (freshStack) gStack->accum.setReferenceSky(d->quality.skyRgb);
+        return 0;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(addDarkNative)(JNIEnv* env, jobject, jlong handle) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.accumulateDark(asFrame(handle)->frame) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(finalizeMasterDarkNative)(JNIEnv* env, jobject) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.finalizeMasterDark() ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+// Aligns, judges and (if accepted) accumulates one decoded frame. overrideMode: -1 auto, 0 discard, 1 keep.
+// outTransform gets the 3x3 alignment followed by the frame's sky level (r, g, b).
+// Returns [starCount, fwhm, eccentricity, skyBackground, score, rejectReason, inliers, stacked].
+JNIEXPORT jfloatArray JNICALL JNI_FN(stackFrameNative)(JNIEnv* env, jobject, jlong handle, jboolean isReference, jboolean autoDiscard, jint overrideMode, jint alignModel, jdoubleArray outTransform) {
+    return guarded<jfloatArray>(env, nullptr, [&]() -> jfloatArray {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        if (!gStack) return nullptr;
+        DecodedFrame* d = asFrame(handle);
+        FrameQuality q = d->quality;
+        Homography H = Homography::identity();
+        const bool sized = d->frame.width == gStack->accum.width() && d->frame.height == gStack->accum.height();
+        if (!sized) {
+            H.valid = false;
+            q.rejectReason = RejectReason::DECODE_ERROR;
+        } else if (isReference) {
+            H.inliers = static_cast<int>(d->stars.size());
+            q.rejectReason = RejectReason::OK;
+        } else {
+            H = alignStars(gStack->refStars, d->stars, static_cast<AlignmentModel>(alignModel), d->frame.width, d->frame.height);
+            if (!H.valid) {
+                if (q.rejectReason == RejectReason::OK) q.rejectReason = RejectReason::ALIGN_FAILED;
+            } else if (q.rejectReason == RejectReason::OK && q.starCount < gStack->refStarCount * 0.35f) {
+                q.rejectReason = RejectReason::CLOUDY_OR_BRIGHT; // thin cloud: sky level looks fine, stars are missing
+            }
+        }
+        bool stack = H.valid && overrideMode != 0;
+        if (overrideMode < 0 && autoDiscard) stack = stack && q.rejectReason == RejectReason::OK;
+        if (stack) stack = gStack->accum.accumulatePass1(d->frame, H, q.skyRgb);
+
+        jdouble t[12];
+        for (int i = 0; i < 9; ++i) t[i] = H.m[i];
+        for (int i = 0; i < 3; ++i) t[9 + i] = q.skyRgb[i];
+        env->SetDoubleArrayRegion(outTransform, 0, 12, t);
+        const jfloat v[8] = {static_cast<float>(q.starCount), q.medianFwhm, q.medianEccentricity, q.skyBackground, q.qualityScore,
+                             static_cast<float>(q.rejectReason), static_cast<float>(H.inliers), stack ? 1.0f : 0.0f};
+        jfloatArray out = env->NewFloatArray(8);
+        if (out) env->SetFloatArrayRegion(out, 0, 8, v);
+        return out;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(beginPass2Native)(JNIEnv* env, jobject) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && (gStack->accum.inPass2() || gStack->accum.beginPass2()) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(stackFramePass2Native)(JNIEnv* env, jobject, jlong handle, jdoubleArray transform, jfloat kappa) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        jdouble t[12];
+        env->GetDoubleArrayRegion(transform, 0, 12, t);
+        Homography H;
+        for (int i = 0; i < 9; ++i) H.m[i] = t[i];
+        H.valid = true;
+        const float sky[3] = {static_cast<float>(t[9]), static_cast<float>(t[10]), static_cast<float>(t[11])};
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.accumulatePass2(asFrame(handle)->frame, H, sky, kappa) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+// The state travels as bytes both ways: JNI strings use a modified UTF-8 that mangles emoji in names.
+JNIEXPORT jboolean JNICALL JNI_FN(writeCheckpointNative)(JNIEnv* env, jobject, jbyteArray state) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::string s(static_cast<size_t>(env->GetArrayLength(state)), '\0');
+        env->GetByteArrayRegion(state, 0, static_cast<jsize>(s.size()), reinterpret_cast<jbyte*>(s.data()));
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.writeCheckpoint(s) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jbyteArray JNICALL JNI_FN(readCheckpointStateNative)(JNIEnv* env, jobject, jstring workDir) {
+    return guarded<jbyteArray>(env, nullptr, [&]() -> jbyteArray {
+        const std::string s = StackAccumulator::readCheckpointState(toStd(env, workDir));
+        if (s.empty()) return nullptr;
+        jbyteArray out = env->NewByteArray(static_cast<jsize>(s.size()));
+        if (out) env->SetByteArrayRegion(out, 0, static_cast<jsize>(s.size()), reinterpret_cast<const jbyte*>(s.data()));
+        return out;
+    });
+}
+
+JNIEXPORT jintArray JNICALL JNI_FN(liveViewNative)(JNIEnv* env, jobject, jint maxDim, jintArray outDims) {
+    return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
+        std::vector<uint32_t> argb;
+        int w = 0, h = 0;
+        {
+            std::lock_guard<std::mutex> lock(gStackMutex);
+            if (!gStack || !gStack->accum.renderLive(maxDim, argb, w, h)) return nullptr;
+        }
+        return argbToJava(env, argb, w, h, outDims);
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(finalizeStackNative)(JNIEnv* env, jobject) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gStackMutex);
+        return gStack && gStack->accum.finalizeToFile() ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT void JNICALL JNI_FN(closeSessionNative)(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gStackMutex);
+    gStack.reset();
+    BlockPool::trim();
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(saveFrameCacheNative)(JNIEnv* env, jobject, jlong handle, jstring path) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        const DecodedFrame* d = asFrame(handle);
+        return saveFrameCache(toStd(env, path), d->frame, d->quality.skyRgb) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jlong JNICALL JNI_FN(loadFrameCacheNative)(JNIEnv* env, jobject, jstring path) {
+    return guarded<jlong>(env, 0, [&]() -> jlong {
+        auto d = std::make_unique<DecodedFrame>();
+        if (!loadFrameCache(toStd(env, path), d->frame, d->quality.skyRgb)) return 0;
+        return static_cast<jlong>(reinterpret_cast<intptr_t>(d.release()));
+    });
+}
+
+// --- Editor ---
+
+// Returns [proxyW, proxyH, fullW, fullH], or null when there is no finished stack in workDir.
+JNIEXPORT jintArray JNICALL JNI_FN(openEditorNative)(JNIEnv* env, jobject, jstring workDir, jint previewLongEdge) {
+    return guarded<jintArray>(env, nullptr, [&]() -> jintArray {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        if (!gEditor.open(toStd(env, workDir), previewLongEdge)) return nullptr;
+        const jint d[4] = {gEditor.proxyWidth(), gEditor.proxyHeight(), gEditor.fullWidth(), gEditor.fullHeight()};
+        jintArray out = env->NewIntArray(4);
+        if (out) env->SetIntArrayRegion(out, 0, 4, d);
+        return out;
+    });
+}
+
+JNIEXPORT void JNICALL JNI_FN(closeEditorNative)(JNIEnv*, jobject) {
+    std::lock_guard<std::mutex> lock(gEditorMutex);
+    gEditor.close();
+}
+
+JNIEXPORT jfloatArray JNICALL JNI_FN(autoParamsNative)(JNIEnv* env, jobject) {
+    return guarded<jfloatArray>(env, nullptr, [&]() -> jfloatArray {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        return gEditor.isOpen() ? packParams(env, gEditor.autoParams()) : nullptr;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(renderPreviewNative)(JNIEnv* env, jobject, jfloatArray params, jobject bitmap, jintArray outHist) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        LockedBitmap bmp(env, bitmap);
+        if (!bmp.pixels || static_cast<int>(bmp.info.width) != gEditor.proxyWidth() || static_cast<int>(bmp.info.height) != gEditor.proxyHeight()) return JNI_FALSE;
+        int32_t hist[1024];
+        if (!gEditor.renderProxy(unpackParams(env, params), bmp.pixels, bmp.info.stride, outHist ? hist : nullptr)) return JNI_FALSE;
+        if (outHist) env->SetIntArrayRegion(outHist, 0, 1024, hist);
+        return JNI_TRUE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(renderRegionNative)(JNIEnv* env, jobject, jfloatArray params, jint x, jint y, jint w, jint h, jint reduce, jobject bitmap) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        LockedBitmap bmp(env, bitmap);
+        if (!bmp.pixels || reduce < 1 || static_cast<int>(bmp.info.width) < w / reduce || static_cast<int>(bmp.info.height) < h / reduce) return JNI_FALSE;
+        return gEditor.renderRegion(unpackParams(env, params), x, y, w, h, reduce, bmp.pixels, bmp.info.stride) ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(exportTiffNative)(JNIEnv* env, jobject, jfloatArray params, jstring path) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        const bool ok = gEditor.exportTiff16(unpackParams(env, params), toStd(env, path), nullptr);
+        BlockPool::trim();
+        return ok ? JNI_TRUE : JNI_FALSE;
+    });
+}
+
+JNIEXPORT jboolean JNICALL JNI_FN(exportBitmapNative)(JNIEnv* env, jobject, jfloatArray params, jobject bitmap) {
+    return guarded<jboolean>(env, JNI_FALSE, [&]() -> jboolean {
+        std::lock_guard<std::mutex> lock(gEditorMutex);
+        LockedBitmap bmp(env, bitmap);
+        if (!bmp.pixels || static_cast<int>(bmp.info.width) != gEditor.fullWidth() || static_cast<int>(bmp.info.height) != gEditor.fullHeight()) return JNI_FALSE;
+        const bool ok = gEditor.exportRgba(unpackParams(env, params), bmp.pixels, bmp.info.stride, nullptr);
+        BlockPool::trim();
+        return ok ? JNI_TRUE : JNI_FALSE;
+    });
 }
 
 } // extern "C"

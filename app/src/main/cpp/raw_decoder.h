@@ -8,16 +8,33 @@
 
 namespace darksky {
 
-// Decode a camera RAW (Sony ARW, Nikon Zf NEF, Canon CR3, DNG, Fuji RAF, Olympus ORF, etc.)
-// from an in-memory buffer into linear RGB float32 [0..1].
-bool decodeRawBuffer(const uint8_t* data, size_t size, bool halfSize, ImageF32& outImage, std::string& outError);
+// White balance shared by every frame of a stack. Cameras on auto white balance change their multipliers
+// from shot to shot, which would tint the stack and break dark subtraction, so the reference frame's wins.
+struct WhiteBalance {
+    float mul[4] = {0, 0, 0, 0};
+    bool valid() const { return mul[0] > 0.0f && mul[1] > 0.0f && mul[2] > 0.0f; }
+};
 
-// Zero-copy RAW decode directly from an Android ParcelFileDescriptor via mmap (falls back to read).
-// Eliminates JVM ByteArray allocation & memcpy overhead on 42MP+ RAW files.
-bool decodeRawFd(int fd, bool halfSize, ImageF32& outImage, std::string& outError);
+struct DecodeOptions {
+    bool halfSize = true;
+    WhiteBalance lockWb;           // used when valid(), otherwise the file's own
+    bool forceLibRaw = false;      // skip the fast Bayer path (tests)
+};
 
-// Decode a fast downscaled preview (maxDim on longest edge) from a RAW buffer or FD.
-bool decodeRawPreview(const uint8_t* data, size_t size, int maxDim, std::vector<uint32_t>& outArgb, int& outW, int& outH, std::string& outError);
-bool decodeRawPreviewFd(int fd, int maxDim, std::vector<uint32_t>& outArgb, int& outW, int& outH, std::string& outError);
+// Decodes a camera RAW from memory into linear sRGB-primary codes. Bayer sensors take a multi-threaded
+// path straight from the sensor data; X-Trans, Foveon and other layouts go through LibRaw's own pipeline.
+bool decodeRawBuffer(const uint8_t* data, size_t size, const DecodeOptions& opt, Frame& out, WhiteBalance& usedWb, std::string& err);
+
+// Same, from an Android ParcelFileDescriptor via mmap (falls back to read for pipes).
+bool decodeRawFd(int fd, const DecodeOptions& opt, Frame& out, WhiteBalance& usedWb, std::string& err);
+
+// Camera-embedded JPEG, for instant thumbnails. False when there is none.
+bool extractThumbnailFd(int fd, std::vector<uint8_t>& jpeg);
+
+// Auto-stretches a small linear RGB image to ARGB so a dark night frame is easy to see.
+void autoStretchArgb(const std::vector<float>& rgb, int w, int h, std::vector<uint32_t>& argb);
+
+// Auto-stretched ARGB preview of a decoded frame, maxDim on its longest edge.
+void renderFramePreview(const Frame& frame, int maxDim, std::vector<uint32_t>& argb, int& outW, int& outH);
 
 } // namespace darksky
